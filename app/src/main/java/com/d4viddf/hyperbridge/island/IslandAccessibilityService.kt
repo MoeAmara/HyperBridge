@@ -696,6 +696,8 @@ class IslandAccessibilityService : AccessibilityService(), LifecycleOwner, ViewM
         private var downX = 0f
         private var downY = 0f
         private var fired = false
+        /** This gesture drags the music card's progress bar (no tap / swipe / long-press). */
+        private var scrubbing = false
         private var tracker: VelocityTracker? = null
         private val longPress = Runnable {
             if (!fired && IslandController.onLongPress(downX, downY)) {
@@ -712,6 +714,12 @@ class IslandAccessibilityService : AccessibilityService(), LifecycleOwner, ViewM
                     return false
                 }
                 MotionEvent.ACTION_DOWN -> {
+                    scrubbing = IslandController.musicTouchDown(event.rawX, event.rawY)
+                    if (scrubbing) {
+                        removeCallbacks(longPress)
+                        fired = true
+                        return true
+                    }
                     tracker?.recycle()
                     tracker = VelocityTracker.obtain().also { it.addMovement(event) }
                     downX = event.rawX
@@ -722,6 +730,8 @@ class IslandAccessibilityService : AccessibilityService(), LifecycleOwner, ViewM
                     if (IslandController.mode.value != IslandMode.HIDDEN) IslandController.onPress(true)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    IslandController.musicTouchMove(event.rawX, event.rawY, scrubbing)
+                    if (scrubbing) return true
                     tracker?.addMovement(event)
                     if (!fired) {
                         val dx = event.rawX - downX
@@ -740,6 +750,12 @@ class IslandAccessibilityService : AccessibilityService(), LifecycleOwner, ViewM
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    IslandController.musicTouchUp(event.rawX, event.rawY, scrubbing)
+                    if (scrubbing) {
+                        scrubbing = false
+                        fired = false
+                        return true
+                    }
                     removeCallbacks(longPress)
                     IslandController.onPress(false)
                     val t = tracker
@@ -763,6 +779,8 @@ class IslandAccessibilityService : AccessibilityService(), LifecycleOwner, ViewM
                     fired = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    IslandController.musicTouchCancel()
+                    scrubbing = false
                     removeCallbacks(longPress)
                     IslandController.onPress(false)
                     tracker?.recycle()
@@ -780,7 +798,7 @@ class IslandAccessibilityService : AccessibilityService(), LifecycleOwner, ViewM
      */
     private fun windowHeightPx(geometry: IslandGeometry): Int =
         (geometry.statusBarHeightPx +
-                geometry.screenWidthPx * IslandLayout.MAX_CARD_HEIGHT_RATIO +
+                geometry.screenWidthPx * IslandLayout.MAX_WINDOW_CARD_RATIO +
                 96f * resources.displayMetrics.density).toInt()
 
     private fun buildParams(geometry: IslandGeometry): WindowManager.LayoutParams {

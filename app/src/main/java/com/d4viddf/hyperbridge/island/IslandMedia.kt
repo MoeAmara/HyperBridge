@@ -40,7 +40,17 @@ data class IslandMediaInfo(
     val positionMs: Long,
     val positionUpdateRealtimeMs: Long,
     val speed: Float,
-    val durationMs: Long
+    val durationMs: Long,
+    /** Next songs in the app's queue (after the playing item), max 4; empty = the app shares no queue. */
+    val queue: List<IslandQueueItem> = emptyList(),
+    /** The app supports seeking (drag on the progress bar). */
+    val canSeek: Boolean = false,
+    /** 2-3 vivid colours from the album art (ambient glow). */
+    val palette: List<Color> = emptyList(),
+    /** The app's own like / add-to-library custom action (null = button hidden). */
+    val likeAction: String? = null,
+    /** Inspector: raw session facts. */
+    val debug: String = ""
 ) {
     /** Current position, extrapolated from the last PlaybackState update. */
     fun currentPositionMs(nowRealtimeMs: Long = SystemClock.elapsedRealtime()): Long {
@@ -52,6 +62,9 @@ data class IslandMediaInfo(
         return pos.coerceAtLeast(0L)
     }
 }
+
+/** One upcoming song in the queue. */
+data class IslandQueueItem(val id: Long, val title: String, val art: ImageBitmap?)
 
 /** Holds the controller of the session being shown, for the card's buttons. */
 object IslandMedia {
@@ -73,10 +86,77 @@ object IslandMedia {
                 IslandButton.PLAY_PAUSE -> {
                     if (isPlayingState(c.playbackState?.state)) t.pause() else t.play()
                 }
+                IslandButton.LIKE -> {
+                    val a = likeActionOf(c.playbackState)
+                    if (a != null) {
+                        t.sendCustomAction(a, null)
+                        IslandCallControl.status("LIKE: sent custom action \"${a.action}\" (${a.name})")
+                    } else {
+                        IslandCallControl.status("LIKE: the app offers no like / add action")
+                    }
+                }
+                IslandButton.OUTPUT -> openOutput()
                 else -> Unit
             }
         } catch (e: Exception) {
             Log.e(TAG, "Transport control failed", e)
+        }
+    }
+
+    fun seekTo(ms: Long) {
+        val c = controller ?: return
+        try {
+            c.transportControls.seekTo(ms.coerceAtLeast(0L))
+        } catch (e: Exception) {
+            Log.e(TAG, "seekTo failed", e)
+        }
+    }
+
+    fun skipToQueueItem(id: Long) {
+        val c = controller ?: return
+        try {
+            c.transportControls.skipToQueueItem(id)
+            IslandCallControl.status("QUEUE: skipToQueueItem($id)")
+        } catch (e: Exception) {
+            Log.e(TAG, "skipToQueueItem failed", e)
+            IslandCallControl.status("QUEUE: skipToQueueItem failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Output device button: Android's own media output switcher (Android 14+), else the Settings media
+     * output panel, else Bluetooth settings. Never opens the music app. The path taken goes to "Last button".
+     */
+    fun openOutput() {
+        val ctx = appContext ?: return
+        val pkg = controller?.packageName ?: ctx.packageName
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                if (android.media.MediaRouter2.getInstance(ctx).showSystemOutputSwitcher()) {
+                    IslandCallControl.status("OUTPUT: system output switcher (MediaRouter2) shown")
+                    return
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "showSystemOutputSwitcher failed", e)
+            }
+        }
+        try {
+            val panel = Intent("com.android.settings.panel.action.MEDIA_OUTPUT")
+                .putExtra("com.android.settings.panel.extra.PACKAGE_NAME", pkg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (panel.resolveActivity(ctx.packageManager) != null) {
+                ctx.startActivity(panel)
+                IslandCallControl.status("OUTPUT: Settings media output panel")
+                return
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "media output panel failed", e)
+        }
+        try {
+            ctx.startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            IslandCallControl.status("OUTPUT: fallback — Bluetooth settings (no output switcher found)")
+        } catch (e: Exception) {
+            IslandCallControl.status("OUTPUT: nothing could be opened (${e.message})")
         }
     }
 
@@ -112,6 +192,20 @@ object IslandMedia {
     }
 }
 
+private val LIKE_WORDS = Regex(
+    "like|heart|thumb_?up|thumbs_?up|favou?rite|fav|save|library|add|collect|love|" +
+        "\u0623\u0639\u062c\u0628|\u0625\u0639\u062c\u0627\u0628|\u0645\u0641\u0636\u0644|\u062d\u0641\u0638|\u0625\u0636\u0627\u0641\u0629|\u0627\u0636\u0627\u0641\u0629|\u0645\u0643\u062a\u0628\u0629",
+    RegexOption.IGNORE_CASE
+)
+private val NOT_LIKE_WORDS = Regex("dislike|thumb_?down|thumbs_?down|unlike|remove|shuffle|repeat|speed", RegexOption.IGNORE_CASE)
+
+/** The like / heart / add-to-library custom action of a playback state, if any. */
+internal fun likeActionOf(state: PlaybackState?): PlaybackState.CustomAction? =
+    state?.customActions?.firstOrNull {
+        val text = it.action + " " + it.name
+        LIKE_WORDS.containsMatchIn(text) && !NOT_LIKE_WORDS.containsMatchIn(text)
+    }
+
 internal fun isPlayingState(state: Int?): Boolean = when (state) {
     PlaybackState.STATE_PLAYING,
     PlaybackState.STATE_BUFFERING,
@@ -142,7 +236,11 @@ class IslandMediaWatcher(private val context: Context) {
     private var cachedMetadata: MediaMetadata? = null
     private var cachedArt: ImageBitmap? = null
     private var cachedAccent: Color? = null
+    private var cachedPalette: List<Color> = emptyList()
     private val iconCache = HashMap<String, ImageBitmap?>()
+    // Queue thumbnails are cached per queue item id (art is loaded once per song).
+    private val queueArtCache = LinkedHashMap<Long, ImageBitmap?>()
+    private var queueArtSession: MediaSession.Token? = null
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { list ->
         onSessions(list ?: emptyList())
@@ -206,6 +304,7 @@ class IslandMediaWatcher(private val context: Context) {
             val cb = object : MediaController.Callback() {
                 override fun onPlaybackStateChanged(state: PlaybackState?) = reevaluate()
                 override fun onMetadataChanged(metadata: MediaMetadata?) = reevaluate()
+                override fun onQueueChanged(queue: MutableList<MediaSession.QueueItem>?) = reevaluate()
                 override fun onSessionDestroyed() = reevaluate()
             }
             try {
@@ -238,6 +337,7 @@ class IslandMediaWatcher(private val context: Context) {
             val bmp = md?.let { loadArt(it) }
             cachedArt = bmp?.asImageBitmap()
             cachedAccent = bmp?.let { accentOf(it) }
+            cachedPalette = bmp?.let { paletteOf(it) } ?: emptyList()
         }
         val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
             ?: md?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
@@ -258,8 +358,68 @@ class IslandMediaWatcher(private val context: Context) {
             positionMs = state?.position ?: 0L,
             positionUpdateRealtimeMs = state?.lastPositionUpdateTime ?: 0L,
             speed = state?.playbackSpeed?.takeIf { it > 0f } ?: 1f,
-            durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L } ?: 0L
+            durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L } ?: 0L,
+            queue = nextQueue(c, state),
+            canSeek = (state?.actions ?: 0L) and PlaybackState.ACTION_SEEK_TO != 0L,
+            palette = cachedPalette,
+            likeAction = likeActionOf(state)?.action,
+            debug = debugOf(c, state)
         )
+    }
+
+    /** The 4 songs after the playing one in the app's queue (empty when the app shares no queue). */
+    private fun nextQueue(c: MediaController, state: PlaybackState?): List<IslandQueueItem> {
+        val q = try { c.queue } catch (_: Exception) { null }
+        if (q.isNullOrEmpty()) return emptyList()
+        if (queueArtSession != c.sessionToken) {
+            queueArtSession = c.sessionToken
+            queueArtCache.clear()
+        }
+        val activeId = state?.activeQueueItemId ?: MediaSession.QueueItem.UNKNOWN_ID.toLong()
+        val idx = q.indexOfFirst { it.queueId == activeId }
+        // Unknown active item: the queue can't be placed, so the row stays hidden rather than guessing.
+        if (idx < 0) return emptyList()
+        val next = q.drop(idx + 1).take(4)
+        val out = next.map { item ->
+            val desc = item.description
+            val art = queueArtCache.getOrPut(item.queueId) {
+                val bmp = desc.iconBitmap?.let { downscale(it, QUEUE_ART_PX) }
+                    ?: desc.iconUri?.let { loadUriThumb(it, QUEUE_ART_PX) }
+                bmp?.asImageBitmap()
+            }
+            IslandQueueItem(item.queueId, desc.title?.toString() ?: "", art)
+        }
+        while (queueArtCache.size > 32) queueArtCache.remove(queueArtCache.keys.first())
+        return out
+    }
+
+    private fun debugOf(c: MediaController, state: PlaybackState?): String = try {
+        val q = c.queue
+        val actions = state?.actions ?: 0L
+        buildString {
+            append("session: ").append(c.packageName).append('\n')
+            append("queue: ").append(if (q == null) "null (app shares no queue)" else "${q.size} items").append('\n')
+            q?.take(6)?.forEachIndexed { i, it ->
+                append("  ").append(i).append(". [").append(it.queueId).append("] ").append(it.description.title ?: "").append('\n')
+            }
+            append("activeQueueItemId: ").append(state?.activeQueueItemId ?: "none").append('\n')
+            append("seek supported: ").append(actions and PlaybackState.ACTION_SEEK_TO != 0L).append('\n')
+            append("skipToQueueItem supported: ").append(actions and PlaybackState.ACTION_SKIP_TO_QUEUE_ITEM != 0L).append('\n')
+            val ca = state?.customActions.orEmpty()
+            append("custom actions: ").append(if (ca.isEmpty()) "none" else ca.size.toString()).append('\n')
+            ca.forEach { append("  • ").append(it.name).append(" (").append(it.action).append(")\n") }
+            append("like button uses: ").append(likeActionOf(state)?.action ?: "nothing (button hidden)")
+        }
+    } catch (e: Exception) {
+        "inspector failed: ${e.message}"
+    }
+
+    private fun loadUriThumb(uri: Uri, px: Int): Bitmap? = try {
+        if (uri.scheme == ContentResolver.SCHEME_CONTENT || uri.scheme == ContentResolver.SCHEME_ANDROID_RESOURCE) {
+            context.contentResolver.loadThumbnail(uri, Size(px, px), null)
+        } else null
+    } catch (_: Exception) {
+        null
     }
 
     private fun loadArt(md: MediaMetadata): Bitmap? {
@@ -283,13 +443,13 @@ class IslandMediaWatcher(private val context: Context) {
         }
     }
 
-    private fun downscale(src: Bitmap): Bitmap? = try {
+    private fun downscale(src: Bitmap, px: Int = ART_PX): Bitmap? = try {
         val soft = if (src.config == Bitmap.Config.HARDWARE) src.copy(Bitmap.Config.ARGB_8888, false) else src
         val largest = max(soft.width, soft.height)
-        if (largest <= ART_PX) {
+        if (largest <= px) {
             soft
         } else {
-            val scale = ART_PX.toFloat() / largest
+            val scale = px.toFloat() / largest
             Bitmap.createScaledBitmap(
                 soft,
                 (soft.width * scale).roundToInt().coerceAtLeast(1),
@@ -311,6 +471,36 @@ class IslandMediaWatcher(private val context: Context) {
         null
     }
 
+    /** Up to 3 clearly different colours from the art (vibrant first), for the ambient glow. */
+    private fun paletteOf(bmp: Bitmap): List<Color> = try {
+        val soft = if (bmp.config == Bitmap.Config.HARDWARE) bmp.copy(Bitmap.Config.ARGB_8888, false) else bmp
+        val p = Palette.from(soft).clearFilters().maximumColorCount(16).generate()
+        val candidates = listOfNotNull(
+            p.vibrantSwatch, p.lightVibrantSwatch, p.darkVibrantSwatch,
+            p.mutedSwatch, p.lightMutedSwatch, p.dominantSwatch, p.darkMutedSwatch
+        )
+        val out = ArrayList<Int>()
+        for (sw in candidates) {
+            val hsl = sw.hsl
+            if (out.none { hueDistance(hslOf(it)[0], hsl[0]) < 28f }) out += sw.rgb
+            if (out.size == 3) break
+        }
+        out.map { Color(it) }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun hslOf(rgb: Int): FloatArray {
+        val out = FloatArray(3)
+        androidx.core.graphics.ColorUtils.colorToHSL(rgb, out)
+        return out
+    }
+
+    private fun hueDistance(a: Float, b: Float): Float {
+        val d = kotlin.math.abs(a - b) % 360f
+        return if (d > 180f) 360f - d else d
+    }
+
     private fun loadIcon(pkg: String): ImageBitmap? = try {
         context.packageManager.getApplicationIcon(pkg).toBitmap(ICON_PX, ICON_PX).asImageBitmap()
     } catch (_: Exception) {
@@ -328,5 +518,6 @@ class IslandMediaWatcher(private val context: Context) {
         private const val TAG = "IslandMediaWatcher"
         private const val ART_PX = 192
         private const val ICON_PX = 72
+        private const val QUEUE_ART_PX = 160
     }
 }

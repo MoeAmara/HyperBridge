@@ -175,6 +175,11 @@ private fun IslandTestScreen(
             StateButton("Incoming", Modifier.weight(1f)) { IslandController.show(IslandMode.INCOMING_PILL) }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StateButton("Music (with queue)", Modifier.weight(1f)) {
+                IslandController.show(IslandMode.MUSIC, musicQueue = true)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             StateButton("Outgoing call", Modifier.weight(1f)) { IslandController.show(IslandMode.COMPACT, outgoing = true) }
             StateButton("Call (answered)", Modifier.weight(1f)) { IslandController.show(IslandMode.COMPACT) }
         }
@@ -236,6 +241,9 @@ private fun IslandTestScreen(
         OutgoingCallSection()
 
         Spacer(Modifier.height(12.dp))
+        MusicCardSection()
+
+        Spacer(Modifier.height(12.dp))
         MusicSection(onOpenNotificationAccess)
 
         Spacer(Modifier.height(12.dp))
@@ -295,6 +303,58 @@ private fun MusicSection(onOpenNotificationAccess: () -> Unit) {
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
+    if (m != null) {
+        val context = LocalContext.current
+        Text("Media inspector", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        Text(
+            m.debug.ifEmpty { "(no session details yet)" } +
+                "\nnext-songs row shows: ${m.queue.size} songs",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedButton(
+            onClick = {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("Island media", m.debug + "\nnext-songs row shows: ${m.queue.size} songs"))
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Copy media inspector") }
+    }
+}
+
+/** Music card look + motion toggles (Phase 4.5). */
+@Composable
+private fun MusicCardSection() {
+    val context = LocalContext.current
+    val l by IslandController.look.collectAsState()
+    fun set(n: IslandLook) {
+        IslandController.setLook(n)
+        IslandCalibrationStore.saveLook(context, n)
+    }
+    Text("Music card", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Text(
+        "The open music card: colours come from the album art. Try \"Music (with queue)\" above to see it " +
+            "without real playback. The next-songs row only appears when the music app shares its queue.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    CalRow("Glow intensity", l.musicGlow * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicGlow = it / 100f)) }
+    CalRow("Colourfulness", l.musicColour * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicColour = it / 100f)) }
+    @Composable
+    fun Toggle(label: String, on: Boolean, change: (Boolean) -> IslandLook) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = on, onCheckedChange = { set(change(it)) })
+        }
+    }
+    Toggle("Colour glow (album colours drifting)", l.musicAmbient) { l.copy(musicAmbient = it) }
+    Toggle("Soft colour rim inside the card", l.musicRim) { l.copy(musicRim = it) }
+    Toggle("Chase light (comet on the progress bar)", l.musicChase) { l.copy(musicChase = it) }
+    Toggle("Drag the bar to seek", l.musicScrub) { l.copy(musicScrub = it) }
+    Toggle("Diffuse light under the finger", l.musicDiffuse) { l.copy(musicDiffuse = it) }
+    Toggle("Ripple on button tap", l.musicRipple) { l.copy(musicRipple = it) }
+    Toggle("Blur crossfade on track change", l.musicTrackBlur) { l.copy(musicTrackBlur = it) }
+    Toggle("Next songs row (queue)", l.musicQueue) { l.copy(musicQueue = it) }
 }
 
 @Composable
@@ -1208,7 +1268,10 @@ private fun CardEditor(
     fun set(d: CardDims) = onChange(c.copy(cards = c.cards + (t to d)))
     val screenDp = g.screenWidthPx / density
     CalRow("Width", rect.w / density, 120f, screenDp, 0.5f, "dp") { set(cur.copy(widthDp = it)) }
-    CalRow("Height", rect.h / density, 40f, screenDp * IslandLayout.MAX_CARD_HEIGHT_RATIO, 0.5f, "dp") {
+    CalRow(
+        if (t == CardType.MUSIC) "Height (without the next-songs row)" else "Height",
+        rect.h / density, 40f, screenDp * IslandLayout.MAX_CARD_HEIGHT_RATIO, 0.5f, "dp"
+    ) {
         set(cur.copy(heightDp = it))
     }
     CalRow("Corner radius", rect.r / density, 0f, 60f, 0.5f, "dp") { set(cur.copy(radiusDp = it)) }
