@@ -322,7 +322,31 @@ private fun MusicSection(onOpenNotificationAccess: () -> Unit) {
     }
 }
 
-/** Music card look + motion toggles (Phase 4.5). */
+/** Segmented "Music card style" picker (Phase 4.6): Exact / Classic / Classic Glow, live + saved. */
+@Composable
+private fun MusicStylePicker() {
+    val context = LocalContext.current
+    val l by IslandController.look.collectAsState()
+    fun set(n: IslandLook) {
+        IslandController.setLook(n)
+        IslandCalibrationStore.saveLook(context, n)
+    }
+    Text("Music card style", style = MaterialTheme.typography.bodyMedium)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("Exact", "Classic", "Classic Glow").forEachIndexed { i, label ->
+            if (l.musicStyle == i) {
+                Button(onClick = { set(l.copy(musicStyle = i)) }, modifier = Modifier.weight(1f)) { Text(label, maxLines = 1) }
+            } else {
+                OutlinedButton(onClick = { set(l.copy(musicStyle = i)) }, modifier = Modifier.weight(1f)) { Text(label, maxLines = 1) }
+            }
+        }
+    }
+    if (l.musicStyle == 2) {
+        CalRow("Glow strength", l.musicClassicGlow * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicClassicGlow = it / 100f)) }
+    }
+}
+
+/** Music card style + the options that still apply (Phase 4.6). */
 @Composable
 private fun MusicCardSection() {
     val context = LocalContext.current
@@ -333,28 +357,24 @@ private fun MusicCardSection() {
     }
     Text("Music card", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
     Text(
-        "The open music card: colours come from the album art. Try \"Music (with queue)\" above to see it " +
-            "without real playback. The next-songs row only appears when the music app shares its queue.",
+        "Exact = the card from your image. Classic = the old card. Classic Glow = the old black card with a " +
+            "slightly stronger album-colour glow. Try \"Music (with queue)\" above to see it without real playback. " +
+            "The next-songs row (Exact only) appears when the music app shares its queue.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
-    CalRow("Glow intensity", l.musicGlow * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicGlow = it / 100f)) }
-    CalRow("Colourfulness", l.musicColour * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicColour = it / 100f)) }
-    @Composable
-    fun Toggle(label: String, on: Boolean, change: (Boolean) -> IslandLook) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-            Switch(checked = on, onCheckedChange = { set(change(it)) })
+    MusicStylePicker()
+    if (l.musicStyle == 0) {
+        @Composable
+        fun Toggle(label: String, on: Boolean, change: (Boolean) -> IslandLook) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                Switch(checked = on, onCheckedChange = { set(change(it)) })
+            }
         }
+        Toggle("Drag the bar to seek", l.musicScrub) { l.copy(musicScrub = it) }
+        Toggle("Next songs row (queue)", l.musicQueue) { l.copy(musicQueue = it) }
     }
-    Toggle("Colour glow (album colours drifting)", l.musicAmbient) { l.copy(musicAmbient = it) }
-    Toggle("Soft colour rim inside the card", l.musicRim) { l.copy(musicRim = it) }
-    Toggle("Chase light (comet on the progress bar)", l.musicChase) { l.copy(musicChase = it) }
-    Toggle("Drag the bar to seek", l.musicScrub) { l.copy(musicScrub = it) }
-    Toggle("Diffuse light under the finger", l.musicDiffuse) { l.copy(musicDiffuse = it) }
-    Toggle("Ripple on button tap", l.musicRipple) { l.copy(musicRipple = it) }
-    Toggle("Blur crossfade on track change", l.musicTrackBlur) { l.copy(musicTrackBlur = it) }
-    Toggle("Next songs row (queue)", l.musicQueue) { l.copy(musicQueue = it) }
 }
 
 @Composable
@@ -1263,13 +1283,15 @@ private fun CardEditor(
     density: Float,
     onChange: (IslandCalibration) -> Unit
 ) {
-    val rect = IslandLayout.cardRect(t, g, c, density)
+    val look by IslandController.look.collectAsState()
+    val rect = IslandLayout.cardRect(t, g, c, density, musicStyle = look.musicStyle)
     val cur = c.card(t)
+    if (t == CardType.MUSIC) MusicStylePicker()
     fun set(d: CardDims) = onChange(c.copy(cards = c.cards + (t to d)))
     val screenDp = g.screenWidthPx / density
     CalRow("Width", rect.w / density, 120f, screenDp, 0.5f, "dp") { set(cur.copy(widthDp = it)) }
     CalRow(
-        if (t == CardType.MUSIC) "Height (without the next-songs row)" else "Height",
+        if (t == CardType.MUSIC && look.musicStyle == 0) "Height (without the next-songs row)" else "Height",
         rect.h / density, 40f, screenDp * IslandLayout.MAX_CARD_HEIGHT_RATIO, 0.5f, "dp"
     ) {
         set(cur.copy(heightDp = it))

@@ -202,26 +202,14 @@ data class IslandLook(
     val outgoingStyle: Int = 0,
     /** Strength of the active outgoing motion style, 0..1. */
     val outgoingAmount: Float = 0.7f,
-    // ---- Music card (Phase 4.5) ----
-    /** Coloured ambient glow from the album art (drifting aurora blobs). */
-    val musicAmbient: Boolean = true,
-    /** Glow intensity 0..1 (ambient, comet, bloom, ripple, diffuse light, art glow, rim). */
-    val musicGlow: Float = 0.9f,
-    /** Colourfulness 0..1: how far the album colours are pushed toward vivid / saturated. */
-    val musicColour: Float = 0.85f,
-    /** Soft coloured rim glow INSIDE the card edge (nothing outside the card). */
-    val musicRim: Boolean = true,
-    /** Glowing comet with a fading tail at the progress head. */
-    val musicChase: Boolean = true,
-    /** Drag on the progress bar to seek (knob + halo). */
+    // ---- Music card (Phase 4.6) ----
+    /** Music card style: 0 = "Exact" (copy of Moe's reference image), 1 = "Classic" (4.4 card), 2 = "Classic Glow". */
+    val musicStyle: Int = 0,
+    /** "Classic Glow" only: strength of the album-colour glow at the bottom of the black card, 0..1. */
+    val musicClassicGlow: Float = 0.3f,
+    /** Drag on the progress bar to seek ("Exact" card). */
     val musicScrub: Boolean = true,
-    /** Soft light that follows the finger on the card. */
-    val musicDiffuse: Boolean = true,
-    /** Light ring from a tapped button. */
-    val musicRipple: Boolean = true,
-    /** Title / artist / art blur out -> blur in on track change. */
-    val musicTrackBlur: Boolean = true,
-    /** Row of the next 4 songs (when the app shares its queue). */
+    /** Row of the next 4 songs (when the app shares its queue; "Exact" card). */
     val musicQueue: Boolean = true
 )
 
@@ -334,8 +322,19 @@ object IslandLayout {
     const val CARD_RADIUS_RATIO = 0.055f      // corner radius of expanded cards
     const val CALL_HEIGHT_RATIO = 0.205f      // expanded call card height
     const val TIMER_HEIGHT_RATIO = 0.195f     // timer / stopwatch / recorder card height
-    /** Expanded music card height WITHOUT the next-songs row (the row adds [queueRowHeightPx]). */
-    const val MUSIC_HEIGHT_RATIO = 0.46f
+    /** "Classic" / "Classic Glow" music card height (the 4.4 card), fraction of the screen width. */
+    const val MUSIC_HEIGHT_RATIO = 0.42f
+
+    // "Exact" music card, measured from Moe's reference image (card 705 px wide there). All are
+    // fractions of the CARD width so the card keeps the image's proportions at any Layout width.
+    /** Card height without the next-songs row (image: 305 / 705). */
+    const val EXACT_BASE_RATIO = 0.4326f
+    /** Side padding of the next-songs row (image: ~33.5 / 705). */
+    const val EXACT_QUEUE_PAD = 0.0475f
+    /** Gap between next-song thumbnails (image: 27 / 705). */
+    const val EXACT_QUEUE_GAP = 0.0383f
+    /** Space under the thumbnails to the card bottom (image: 28 / 705). */
+    const val EXACT_QUEUE_BOTTOM = 0.0400f
 
     /** Tallest card the Layout screen allows (fraction of the screen width); the windows are sized for it. */
     const val MAX_CARD_HEIGHT_RATIO = 0.62f
@@ -343,16 +342,12 @@ object IslandLayout {
     /** The windows also fit the music card plus its next-songs row (fraction of the screen width). */
     const val MAX_WINDOW_CARD_RATIO = 0.88f
 
-    /** Music card: side padding and gap of the next-songs row, dp. */
-    const val QUEUE_PAD_DP = 18f
-    const val QUEUE_GAP_DP = 10f
-
-    /** Size of one next-song thumbnail for a music card of width [cardW] px. */
+    /** Size of one next-song thumbnail ("Exact" card) for a card of width [cardW] px. */
     fun queueThumbPx(cardW: Float, density: Float): Float =
-        ((cardW - 2f * QUEUE_PAD_DP * density - 3f * QUEUE_GAP_DP * density) / 4f).coerceIn(28f * density, 84f * density)
+        ((cardW * (1f - 2f * EXACT_QUEUE_PAD - 3f * EXACT_QUEUE_GAP)) / 4f).coerceAtLeast(28f * density)
 
-    /** Height the next-songs row adds to the music card (thumbnail + spacing). */
-    fun queueRowHeightPx(cardW: Float, density: Float): Float = queueThumbPx(cardW, density) + 14f * density
+    /** Height the next-songs row adds to the "Exact" music card (thumbnail + space under it). */
+    fun queueRowHeightPx(cardW: Float, density: Float): Float = queueThumbPx(cardW, density) + cardW * EXACT_QUEUE_BOTTOM
 
     /** Space between the icon and the time when both sit right of the camera. */
     private const val RIGHT_SPACING_DP = 7f
@@ -431,15 +426,20 @@ object IslandLayout {
     }
 
     /** Resolved card size in px. */
-    fun cardRect(t: CardType, g: IslandGeometry, c: IslandCalibration, density: Float, musicQueue: Boolean = false): IslandRectPx {
+    fun cardRect(
+        t: CardType, g: IslandGeometry, c: IslandCalibration, density: Float, musicQueue: Boolean = false,
+        musicStyle: Int = IslandController.look.value.musicStyle
+    ): IslandRectPx {
         val screenW = g.screenWidthPx.toFloat()
         val d = c.card(t)
         val margin = screenW * CARD_MARGIN_RATIO
         val top = max(g.statusBarHeightPx.toFloat(), g.cameraCenterYPx + g.cameraDiameterPx / 2f) + 6f * density
         val w = if (d.widthDp > 0f) min(d.widthDp * density, screenW) else screenW - margin * 2f
-        val base = if (d.heightDp > 0f) min(d.heightDp * density, screenW * MAX_CARD_HEIGHT_RATIO) else screenW * t.heightRatio
-        // Music: the Layout height is the card without the next-songs row; the row adds its own height.
-        val h = if (t == CardType.MUSIC && musicQueue) base + queueRowHeightPx(w, density) else base
+        val exact = t == CardType.MUSIC && musicStyle == 0
+        val auto = if (exact) w * EXACT_BASE_RATIO else screenW * t.heightRatio
+        val base = if (d.heightDp > 0f) min(d.heightDp * density, screenW * MAX_CARD_HEIGHT_RATIO) else auto
+        // "Exact" music: the Layout height is the card without the next-songs row; the row adds its own height.
+        val h = if (exact && musicQueue) base + queueRowHeightPx(w, density) else base
         val r = if (d.radiusDp >= 0f) min(d.radiusDp * density, min(w, h) / 2f) else screenW * CARD_RADIUS_RATIO
         return IslandRectPx(cx = screenW / 2f + c.offsetXPx, top = top, w = w, h = h, r = r)
     }
@@ -698,15 +698,9 @@ object IslandCalibrationStore {
             blurFollowView = p.getBoolean("look.blurFollowView", d.blurFollowView),
             outgoingStyle = p.getInt("look.outgoingStyle", d.outgoingStyle).coerceIn(0, 1),
             outgoingAmount = p.getFloat("look.outgoingAmount", d.outgoingAmount),
-            musicAmbient = p.getBoolean("look.musicAmbient", d.musicAmbient),
-            musicGlow = p.getFloat("look.musicGlow", d.musicGlow),
-            musicColour = p.getFloat("look.musicColour", d.musicColour),
-            musicRim = p.getBoolean("look.musicRim", d.musicRim),
-            musicChase = p.getBoolean("look.musicChase", d.musicChase),
+            musicStyle = p.getInt("look.musicStyle", d.musicStyle).coerceIn(0, 2),
+            musicClassicGlow = p.getFloat("look.musicClassicGlow", d.musicClassicGlow),
             musicScrub = p.getBoolean("look.musicScrub", d.musicScrub),
-            musicDiffuse = p.getBoolean("look.musicDiffuse", d.musicDiffuse),
-            musicRipple = p.getBoolean("look.musicRipple", d.musicRipple),
-            musicTrackBlur = p.getBoolean("look.musicTrackBlur", d.musicTrackBlur),
             musicQueue = p.getBoolean("look.musicQueue", d.musicQueue)
         )
     }
@@ -720,15 +714,9 @@ object IslandCalibrationStore {
             .putBoolean("look.blurFollowView", l.blurFollowView)
             .putInt("look.outgoingStyle", l.outgoingStyle)
             .putFloat("look.outgoingAmount", l.outgoingAmount)
-            .putBoolean("look.musicAmbient", l.musicAmbient)
-            .putFloat("look.musicGlow", l.musicGlow)
-            .putFloat("look.musicColour", l.musicColour)
-            .putBoolean("look.musicRim", l.musicRim)
-            .putBoolean("look.musicChase", l.musicChase)
+            .putInt("look.musicStyle", l.musicStyle)
+            .putFloat("look.musicClassicGlow", l.musicClassicGlow)
             .putBoolean("look.musicScrub", l.musicScrub)
-            .putBoolean("look.musicDiffuse", l.musicDiffuse)
-            .putBoolean("look.musicRipple", l.musicRipple)
-            .putBoolean("look.musicTrackBlur", l.musicTrackBlur)
             .putBoolean("look.musicQueue", l.musicQueue)
             .apply()
     }
@@ -772,10 +760,8 @@ object IslandCalibrationStore {
             put("blurDp", l.blurDp.toDouble()); put("tint", l.tint.toDouble()); put("solid", l.solid)
             put("bubbleGlow", l.bubbleGlow); put("blurFollowView", l.blurFollowView)
             put("outgoingStyle", l.outgoingStyle); put("outgoingAmount", l.outgoingAmount.toDouble())
-            put("musicAmbient", l.musicAmbient); put("musicGlow", l.musicGlow.toDouble())
-            put("musicColour", l.musicColour.toDouble()); put("musicRim", l.musicRim)
-            put("musicChase", l.musicChase); put("musicScrub", l.musicScrub); put("musicDiffuse", l.musicDiffuse)
-            put("musicRipple", l.musicRipple); put("musicTrackBlur", l.musicTrackBlur); put("musicQueue", l.musicQueue)
+            put("musicStyle", l.musicStyle); put("musicClassicGlow", l.musicClassicGlow.toDouble())
+            put("musicScrub", l.musicScrub); put("musicQueue", l.musicQueue)
         })
         return o.toString(2)
     }
@@ -820,15 +806,9 @@ object IslandCalibrationStore {
             lj.f("blurDp", l0.blurDp), lj.f("tint", l0.tint), lj.optBoolean("solid", l0.solid),
             lj.optBoolean("bubbleGlow", l0.bubbleGlow), lj.optBoolean("blurFollowView", l0.blurFollowView),
             lj.optInt("outgoingStyle", l0.outgoingStyle).coerceIn(0, 1), lj.f("outgoingAmount", l0.outgoingAmount),
-            musicAmbient = lj.optBoolean("musicAmbient", l0.musicAmbient),
-            musicGlow = lj.f("musicGlow", l0.musicGlow),
-            musicColour = lj.f("musicColour", l0.musicColour),
-            musicRim = lj.optBoolean("musicRim", l0.musicRim),
-            musicChase = lj.optBoolean("musicChase", l0.musicChase),
+            musicStyle = lj.optInt("musicStyle", l0.musicStyle).coerceIn(0, 2),
+            musicClassicGlow = lj.f("musicClassicGlow", l0.musicClassicGlow),
             musicScrub = lj.optBoolean("musicScrub", l0.musicScrub),
-            musicDiffuse = lj.optBoolean("musicDiffuse", l0.musicDiffuse),
-            musicRipple = lj.optBoolean("musicRipple", l0.musicRipple),
-            musicTrackBlur = lj.optBoolean("musicTrackBlur", l0.musicTrackBlur),
             musicQueue = lj.optBoolean("musicQueue", l0.musicQueue)
         )
         return Triple(c, m, l)
@@ -1014,19 +994,6 @@ object IslandController {
     private val _mockMusicQueue = MutableStateFlow(false)
     val mockMusicQueue: StateFlow<Boolean> = _mockMusicQueue.asStateFlow()
 
-    /** Finger on the open music card (screen px) for the diffuse light; null = not touching. */
-    data class CardTouch(val x: Float, val y: Float, val down: Boolean)
-
-    private val _cardTouch = MutableStateFlow<CardTouch?>(null)
-    val cardTouch: StateFlow<CardTouch?> = _cardTouch.asStateFlow()
-
-    /** A tapped music-card control (screen px of its centre); [seq] makes every tap a new ripple. */
-    data class IslandRipple(val x: Float, val y: Float, val seq: Int)
-
-    private val _ripple = MutableStateFlow<IslandRipple?>(null)
-    val ripple: StateFlow<IslandRipple?> = _ripple.asStateFlow()
-    private var rippleSeq = 0
-
     /** Dragging on the progress bar: fraction 0..1 under the finger (null = not scrubbing). */
     private val _scrub = MutableStateFlow<Float?>(null)
     val scrub: StateFlow<Float?> = _scrub.asStateFlow()
@@ -1168,7 +1135,6 @@ object IslandController {
         seekRect = null
         queueRects.clear()
         _scrub.value = null
-        _cardTouch.value = null
     }
 
     /** Changes the mode of the shown content (pill <-> card), keeping what is shown. */
@@ -1506,10 +1472,8 @@ object IslandController {
         if (m == IslandMode.MUSIC) {
             val queueHit = queueRects.entries.firstOrNull { (_, r) -> r.contains(Offset(x, y)) }
             if (hit != null) {
-                buttonRects[hit]?.let { emitRipple(it) }
                 if (_media.value != null) IslandMedia.press(hit)
             } else if (queueHit != null) {
-                emitRipple(queueHit.value)
                 if (_media.value != null) IslandMedia.skipToQueueItem(queueHit.key)
             } else if (_media.value != null && !_locked.value) {
                 openOwnerApp()
@@ -1668,12 +1632,6 @@ object IslandController {
         queueRects.putAll(rects)
     }
 
-    private fun emitRipple(r: Rect) {
-        if (!_look.value.musicRipple) return
-        rippleSeq += 1
-        _ripple.value = IslandRipple(r.center.x, r.center.y, rippleSeq)
-    }
-
     private fun seekFraction(x: Float): Float {
         val r = seekRect ?: return 0f
         return ((x - r.left) / r.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
@@ -1686,12 +1644,11 @@ object IslandController {
     fun musicTouchDown(x: Float, y: Float): Boolean {
         if (_mode.value != IslandMode.MUSIC) return false
         val l = _look.value
-        if (l.musicDiffuse) _cardTouch.value = CardTouch(x, y, true)
         val r = seekRect ?: return false
         val media = _media.value
         val canSeek = media?.canSeek ?: true // mock card: scrub is shown (seeks nothing)
         val zone = Rect(r.left - 6f, r.top - 14f, r.right + 6f, r.bottom + 14f)
-        if (l.musicScrub && canSeek && zone.contains(Offset(x, y))) {
+        if (l.musicStyle == 0 && l.musicScrub && canSeek && zone.contains(Offset(x, y))) {
             _scrub.value = seekFraction(x)
             return true
         }
@@ -1700,13 +1657,10 @@ object IslandController {
 
     fun musicTouchMove(x: Float, y: Float, scrubbing: Boolean) {
         if (_mode.value != IslandMode.MUSIC) return
-        if (_look.value.musicDiffuse) _cardTouch.value = CardTouch(x, y, true)
         if (scrubbing) _scrub.value = seekFraction(x)
     }
 
     fun musicTouchUp(x: Float, y: Float, scrubbing: Boolean) {
-        val last = _cardTouch.value
-        if (last != null) _cardTouch.value = CardTouch(x, y, false)
         if (!scrubbing) return
         val f = seekFraction(x)
         _scrub.value = null
@@ -1716,7 +1670,6 @@ object IslandController {
     }
 
     fun musicTouchCancel() {
-        _cardTouch.value?.let { _cardTouch.value = it.copy(down = false) }
         _scrub.value = null
     }
 

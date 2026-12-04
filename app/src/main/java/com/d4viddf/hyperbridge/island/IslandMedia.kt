@@ -35,6 +35,8 @@ data class IslandMediaInfo(
     val artist: String,
     val art: ImageBitmap?,
     val appIcon: ImageBitmap?,
+    /** The app's monochrome (themed) icon glyph, white on transparent; null when the app has none. */
+    val appGlyph: ImageBitmap? = null,
     val accent: Color?,
     val playing: Boolean,
     val positionMs: Long,
@@ -238,9 +240,13 @@ class IslandMediaWatcher(private val context: Context) {
     private var cachedAccent: Color? = null
     private var cachedPalette: List<Color> = emptyList()
     private val iconCache = HashMap<String, ImageBitmap?>()
+    private val glyphCache = HashMap<String, ImageBitmap?>()
     // Queue thumbnails are cached per queue item id (art is loaded once per song).
     private val queueArtCache = LinkedHashMap<Long, ImageBitmap?>()
     private var queueArtSession: MediaSession.Token? = null
+    private val remoteArtLru = android.util.LruCache<String, Bitmap>(48)
+    private val remotePending = HashSet<Long>()
+    private val remoteArtPool = java.util.concurrent.Executors.newFixedThreadPool(4)
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { list ->
         onSessions(list ?: emptyList())
@@ -353,6 +359,7 @@ class IslandMediaWatcher(private val context: Context) {
             artist = artist,
             art = cachedArt,
             appIcon = iconCache.getOrPut(c.packageName) { loadIcon(c.packageName) },
+            appGlyph = glyphCache.getOrPut(c.packageName) { loadGlyph(c.packageName) },
             accent = cachedAccent,
             playing = isPlayingState(state?.state),
             positionMs = state?.position ?: 0L,
@@ -382,15 +389,90 @@ class IslandMediaWatcher(private val context: Context) {
         val next = q.drop(idx + 1).take(4)
         val out = next.map { item ->
             val desc = item.description
-            val art = queueArtCache.getOrPut(item.queueId) {
-                val bmp = desc.iconBitmap?.let { downscale(it, QUEUE_ART_PX) }
-                    ?: desc.iconUri?.let { loadUriThumb(it, QUEUE_ART_PX) }
-                bmp?.asImageBitmap()
+            val art: ImageBitmap? = if (queueArtCache.containsKey(item.queueId)) {
+                queueArtCache[item.queueId]
+            } else {
+                val uri = queueArtUriOf(desc)
+                val local = desc.iconBitmap?.let { downscale(it, QUEUE_ART_PX) }
+                    ?: uri?.takeIf { !isRemote(it) }?.let { loadUriThumb(it, QUEUE_ART_PX) }
+                when {
+                    local != null -> local.asImageBitmap().also { queueArtCache[item.queueId] = it }
+                    uri != null && isRemote(uri) -> { requestRemoteQueueArt(c.sessionToken, item.queueId, uri); null }
+                    else -> { queueArtCache[item.queueId] = null; null }
+                }
             }
             IslandQueueItem(item.queueId, desc.title?.toString() ?: "", art)
         }
         while (queueArtCache.size > 32) queueArtCache.remove(queueArtCache.keys.first())
         return out
+    }
+
+    /** Queue art URI: the description's iconUri, else metadata-style URI keys some apps put in extras. */
+    private fun queueArtUriOf(desc: android.media.MediaDescription): Uri? {
+        desc.iconUri?.let { return it }
+        val ex = desc.extras ?: return null
+        val s = try {
+            ex.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+                ?: ex.getString(MediaMetadata.METADATA_KEY_ART_URI)
+                ?: ex.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+        } catch (_: Exception) { null } ?: return null
+        return try { Uri.parse(s) } catch (_: Exception) { null }
+    }
+
+    private fun isRemote(uri: Uri): Boolean = uri.scheme == "http" || uri.scheme == "https"
+
+    /** Downloads http(s) queue art off the main thread (max 4 at once), then refreshes the island. */
+    private fun requestRemoteQueueArt(session: MediaSession.Token, queueId: Long, uri: Uri) {
+        val key = uri.toString()
+        remoteArtLru.get(key)?.let { queueArtCache[queueId] = it.asImageBitmap(); return }
+        synchronized(remotePending) { if (!remotePending.add(queueId)) return }
+        remoteArtPool.execute {
+            val bmp = fetchRemoteThumb(key, QUEUE_ART_PX)
+            if (bmp != null) remoteArtLru.put(key, bmp)
+            handler.post {
+                synchronized(remotePending) { remotePending.remove(queueId) }
+                if (queueArtSession == session) {
+                    queueArtCache[queueId] = bmp?.asImageBitmap()
+                    if (bmp != null) reevaluate()
+                }
+            }
+        }
+    }
+
+    private fun fetchRemoteThumb(url: String, px: Int): Bitmap? {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                instanceFollowRedirects = true
+            }
+            if (conn.responseCode !in 200..299) return null
+            val bytes = conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 6 * 1024 * 1024) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= px) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.let { downscale(it, px) }
+        } catch (e: Exception) {
+            Log.w(TAG, "Queue art download failed: ${e.message}")
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
     }
 
     private fun debugOf(c: MediaController, state: PlaybackState?): String = try {
@@ -400,7 +482,20 @@ class IslandMediaWatcher(private val context: Context) {
             append("session: ").append(c.packageName).append('\n')
             append("queue: ").append(if (q == null) "null (app shares no queue)" else "${q.size} items").append('\n')
             q?.take(6)?.forEachIndexed { i, it ->
-                append("  ").append(i).append(". [").append(it.queueId).append("] ").append(it.description.title ?: "").append('\n')
+                val d = it.description
+                val exUri = try {
+                    d.extras?.let { ex ->
+                        ex.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+                            ?: ex.getString(MediaMetadata.METADATA_KEY_ART_URI)
+                            ?: ex.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+                    }
+                } catch (_: Exception) { null }
+                append("  ").append(i).append(". [").append(it.queueId).append("] ").append(d.title ?: "")
+                    .append("  | iconBitmap: ").append(if (d.iconBitmap != null) "y" else "n")
+                    .append(", iconUri: ").append(d.iconUri?.scheme ?: "none")
+                    .append(", extrasArtUri: ").append(exUri?.let { u -> Uri.parse(u).scheme ?: "?" } ?: "none")
+                    .append(", extras keys: ").append(d.extras?.keySet()?.joinToString(",") ?: "none")
+                    .append('\n')
             }
             append("activeQueueItemId: ").append(state?.activeQueueItemId ?: "none").append('\n')
             append("seek supported: ").append(actions and PlaybackState.ACTION_SEEK_TO != 0L).append('\n')
@@ -507,6 +602,28 @@ class IslandMediaWatcher(private val context: Context) {
         null
     }
 
+    /**
+     * The app's monochrome layer (Android 13+ themed icon), drawn white on transparent, for the "Exact"
+     * card's white app circle. The layer covers the adaptive icon's full 108 dp canvas, so the glyph sits
+     * in its middle ~60 % like a launcher's themed icon. Null when the app ships no monochrome icon.
+     */
+    private fun loadGlyph(pkg: String): ImageBitmap? = try {
+        if (Build.VERSION.SDK_INT < 33) null else {
+            val adaptive = context.packageManager.getApplicationIcon(pkg) as? android.graphics.drawable.AdaptiveIconDrawable
+            val mono = adaptive?.monochrome?.mutate()
+            if (mono == null) null else {
+                val bmp = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888)
+                val cv = android.graphics.Canvas(bmp)
+                mono.setBounds(0, 0, ICON_PX, ICON_PX)
+                mono.setTint(android.graphics.Color.WHITE)
+                mono.draw(cv)
+                bmp.asImageBitmap()
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun appLabel(pkg: String): String = try {
         val pm = context.packageManager
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
@@ -517,7 +634,7 @@ class IslandMediaWatcher(private val context: Context) {
     companion object {
         private const val TAG = "IslandMediaWatcher"
         private const val ART_PX = 192
-        private const val ICON_PX = 72
+        private const val ICON_PX = 96
         private const val QUEUE_ART_PX = 160
     }
 }

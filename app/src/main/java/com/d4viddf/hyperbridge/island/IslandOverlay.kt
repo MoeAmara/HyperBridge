@@ -1,7 +1,6 @@
 package com.d4viddf.hyperbridge.island
 
 import android.os.SystemClock
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.CubicBezierEasing
@@ -49,8 +48,6 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material.icons.rounded.SpeakerGroup
-import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -81,6 +78,11 @@ import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TileMode
@@ -114,6 +116,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -323,7 +326,7 @@ fun IslandOverlay(
     val layoutPreview by IslandController.layoutPreview.collectAsState()
     val mockMusicQueue by IslandController.mockMusicQueue.collectAsState()
     // Music card height: + the next-songs row when there is a queue to show (animated on the island spring).
-    val musicQueueNow = look.musicQueue && (media?.queue?.isNotEmpty() ?: mockMusicQueue)
+    val musicQueueNow = look.musicStyle == 0 && look.musicQueue && (media?.queue?.isNotEmpty() ?: mockMusicQueue)
     val latestMusicQueue by rememberUpdatedState(musicQueueNow)
     val latestPreview by rememberUpdatedState(layoutPreview)
     val textMeasurer = rememberTextMeasurer()
@@ -1985,52 +1988,182 @@ private fun CompactMusicContent(media: IslandMediaInfo?) {
     )
 }
 
-// ---- Music card (Phase 4.5) -------------------------------------------------------------------
+// ---- Music card (Phase 4.6) -------------------------------------------------------------------
+//
+// Three styles (Island Test / Layout "Music card style"):
+//  0 "Exact"        - a copy of Moe's reference image (dark glass card, big white play circle, next 4 songs).
+//  1 "Classic"      - the 4.4 card, unchanged.
+//  2 "Classic Glow" - the 4.4 black card with a slightly stronger album-colour glow at the bottom.
 
-/** Mock palette for the preview card (purple / blue / pink, like the reference video). */
-private val MockMusicPalette = listOf(Color(0xFF8A5CFF), Color(0xFF2F7BFF), Color(0xFFFF4FA3))
-
-/** Pushes a colour toward vivid: [k] 0 = as is, 1 = fully saturated and bright. */
-private fun vivid(c: Color, k: Float): Color {
-    val hsv = FloatArray(3)
-    android.graphics.Color.RGBToHSV(
-        (c.red * 255f).roundToInt(), (c.green * 255f).roundToInt(), (c.blue * 255f).roundToInt(), hsv
-    )
-    val kk = k.coerceIn(0f, 1f)
-    hsv[1] = hsv[1] + (max(hsv[1], 0.92f) - hsv[1]) * kk
-    hsv[2] = hsv[2] + (max(hsv[2], 0.95f) - hsv[2]) * kk
-    return Color(android.graphics.Color.HSVToColor(hsv))
-}
-
-/** Rotates the hue of [c] by [deg] (fills a palette that has fewer than 3 colours). */
-private fun hueShift(c: Color, deg: Float): Color {
-    val hsv = FloatArray(3)
-    android.graphics.Color.RGBToHSV(
-        (c.red * 255f).roundToInt(), (c.green * 255f).roundToInt(), (c.blue * 255f).roundToInt(), hsv
-    )
-    hsv[0] = (hsv[0] + deg + 360f) % 360f
-    return Color(android.graphics.Color.HSVToColor(hsv))
-}
-
-/** Three glow colours from the art palette (or the accent), pushed toward vivid by [colourfulness]. */
-private fun musicColours(media: IslandMediaInfo?, colourfulness: Float): List<Color> {
-    val base = when {
-        media == null -> MockMusicPalette
-        media.palette.isNotEmpty() -> media.palette
-        else -> listOf(media.accent ?: IslandSpec.MusicGreen)
+@Composable
+private fun MusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int) {
+    val look by IslandController.look.collectAsState()
+    when (look.musicStyle) {
+        1 -> ClassicMusicContent(media, mockElapsedSeconds, glow = 0f)
+        2 -> ClassicMusicContent(media, mockElapsedSeconds, glow = look.musicClassicGlow.coerceIn(0f, 1f))
+        else -> ExactMusicContent(media, mockElapsedSeconds)
     }
-    val three = when (base.size) {
-        1 -> listOf(base[0], hueShift(base[0], 38f), hueShift(base[0], -42f))
-        2 -> listOf(base[0], base[1], hueShift(base[0], 40f))
-        else -> base.take(3)
-    }
-    return three.map { vivid(it, colourfulness) }
 }
 
-/** Holds card-origin coordinates without recomposing (read in draw / effects only). */
-private class CardOrigin {
-    var x = 0f
-    var y = 0f
+/**
+ * The 4.4 music card (restored as "Classic"). [glow] > 0 = "Classic Glow": the same black card, only the
+ * album-colour glow at the bottom is a little stronger and a little taller.
+ */
+@Composable
+private fun ClassicMusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int, glow: Float) {
+    val touchPad = with(LocalDensity.current) { 10.dp.toPx() }
+    // Real media: extrapolate the position from the last PlaybackState (ticks 4x/s while playing).
+    val positionMs by produceState(initialValue = media?.currentPositionMs() ?: 0L, media) {
+        val m = media ?: return@produceState
+        value = m.currentPositionMs()
+        while (m.playing) {
+            delay(250)
+            value = m.currentPositionMs(SystemClock.elapsedRealtime())
+        }
+    }
+    val elapsedSeconds: Int
+    val totalSeconds: Int
+    if (media != null) {
+        elapsedSeconds = (positionMs / 1000L).toInt()
+        totalSeconds = (media.durationMs / 1000L).toInt()
+    } else {
+        elapsedSeconds = mockElapsedSeconds
+        totalSeconds = 324
+    }
+    val progress = if (totalSeconds > 0) (elapsedSeconds.toFloat() / totalSeconds).coerceIn(0f, 1f) else 0f
+    val accent = media?.accent ?: IslandSpec.MusicGreen
+    val playing = media?.playing ?: true
+    val title = media?.title ?: "Wicked Games"
+    val artist = media?.artist ?: "The Weeknd"
+    // Classic: 0.22 alpha over the bottom 45 %. Classic Glow: up to 0.60 alpha over up to 65 %.
+    val glowAlpha = 0.22f + 0.38f * glow
+    val glowHeight = 0.45f + 0.20f * glow
+
+    Box(Modifier.fillMaxSize()) {
+        // Soft accent glow at the bottom, tinted by the album art (green in the reference).
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(glowHeight)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, accent.copy(alpha = glowAlpha))
+                    )
+                )
+        )
+        Column(
+            modifier = Modifier.fillMaxSize().padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AlbumArt(media?.art, sizeDp = 44f, radiusDp = 8f)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        color = IslandSpec.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = artist,
+                        color = IslandSpec.TextSecondary,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                val icon = media?.appIcon
+                if (icon != null) {
+                    Image(
+                        bitmap = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(26.dp).clip(CircleShape)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.size(26.dp).clip(CircleShape).background(IslandSpec.MusicGreen),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MusicNote,
+                            contentDescription = null,
+                            tint = Color.Black,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.SkipPrevious, null, tint = IslandSpec.TextPrimary,
+                    modifier = Modifier.size(30.dp).reportButton(IslandButton.PREV, touchPad)
+                )
+                Spacer(Modifier.width(44.dp))
+                Icon(
+                    if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null,
+                    tint = IslandSpec.TextPrimary,
+                    modifier = Modifier.size(38.dp).reportButton(IslandButton.PLAY_PAUSE, touchPad)
+                )
+                Spacer(Modifier.width(44.dp))
+                Icon(
+                    Icons.Rounded.SkipNext, null, tint = IslandSpec.TextPrimary,
+                    modifier = Modifier.size(30.dp).reportButton(IslandButton.NEXT, touchPad)
+                )
+            }
+
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = formatClock(elapsedSeconds),
+                        color = IslandSpec.TextSecondary,
+                        fontSize = 11.sp,
+                        style = DigitsStyle
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(IslandSpec.TextPrimary.copy(alpha = 0.2f))
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progress)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(IslandSpec.TextPrimary)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (totalSeconds > 0) formatClock(totalSeconds) else "--:--",
+                        color = IslandSpec.TextSecondary,
+                        fontSize = 11.sp,
+                        style = DigitsStyle
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(accent.copy(alpha = 0.55f))
+                )
+            }
+        }
+    }
 }
 
 private data class TrackFace(
@@ -2040,31 +2173,42 @@ private data class TrackFace(
 )
 
 /**
- * Expanded music card: art + title + artist + app icon, progress row, controls row (output, prev, big
- * white play/pause, next, add), and the next 4 songs of the queue. Light effects are drawn in draw
- * passes only (frame clock read inside Canvas), so nothing relayouts per frame.
+ * Reference image geometry, in the image's own pixels (card = 705 x 305 without the songs row, top-left
+ * of the card = 0,0). Horizontal positions scale with the card width, vertical anchors with the card's
+ * base height, sizes with the smaller of the two scales (so nothing overlaps at an odd Layout size).
  */
+private object Exact {
+    const val W = 705f
+    const val H = 305f
+    // header
+    const val ART_X = 34f; const val ART_CY = 79.5f; const val ART = 93f; const val ART_R = 15f
+    const val TEXT_X = 142f; const val TEXT_CY = 81.5f
+    const val TITLE = 35f; const val ARTIST = 29.5f; const val TEXT_GAP = 8f
+    const val ICON_X = 622f; const val ICON_CY = 59.5f; const val ICON = 48f
+    // progress row
+    const val BAR_CY = 158f; const val BAR_X0 = 101f; const val BAR_X1 = 601f; const val BAR_T = 7f
+    const val TIME = 20f; const val TIME_L = 35f; const val TIME_R = 666f
+    // controls row
+    const val CTRL_CY = 231f
+    const val OUT_CX = 77.5f; const val PREV_CX = 216.5f; const val PLAY_CX = 350f; const val NEXT_CX = 483.5f; const val ADD_CX = 624.5f
+    const val PLAY = 89f
+}
+
+private val ExactPlayWhite = Color(0xFFEFF1F7)
+private val ExactGlyphDark = Color(0xFF121214)
+private val ExactFillStart = Color(0xFFE5BFE6) // pinkish white at the start of the progress fill
+private val ExactHalo = Color(0xFFF07DB8)      // soft pink glow behind the fill head
+
+/** "Exact": a copy of Moe's reference image. Motion = only the glow at the bar head and a track crossfade. */
 @Composable
-private fun MusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int) {
+private fun ExactMusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int) {
     val density = LocalDensity.current
-    val d = density.density
-    val touchPad = with(density) { 10.dp.toPx() }
     val look by IslandController.look.collectAsState()
     val mockQueue = LocalMockMusicQueue.current
-    val cornerPx = LocalContentRadius.current
-    val glow = look.musicGlow.coerceIn(0f, 1f)
-
-    // Palette colours animate when the track changes (the glow crossfades instead of jumping).
-    val target = musicColours(media, look.musicColour)
-    val c0 by animateColorAsState(target[0], tween(700), label = "mc0")
-    val c1 by animateColorAsState(target[1], tween(700), label = "mc1")
-    val c2 by animateColorAsState(target[2], tween(700), label = "mc2")
-
     val playing = media?.playing ?: true
     val clock = rememberFrameClock(running = playing)
-    val origin = remember { CardOrigin() }
 
-    // ---- elapsed text (4x/s), scrub, seek hold ----
+    // ---- position, scrub, seek hold ----
     val positionMs by produceState(initialValue = media?.currentPositionMs() ?: 0L, media) {
         val m = media ?: return@produceState
         value = m.currentPositionMs()
@@ -2075,8 +2219,9 @@ private fun MusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int) {
     }
     val scrub by IslandController.scrub.collectAsState()
     val seekHold by IslandController.seekHold.collectAsState()
-    val totalMs = if (media != null) media.durationMs else 324_000L
-    val mockStart = remember { SystemClock.elapsedRealtime() }
+    val totalMs = if (media != null) media.durationMs else 178_000L
+    // Mock card: starts at 0:49 of 2:58 like the image, then ticks with the preview clock.
+    val mockS = if (totalMs > 0L) ((10 + mockElapsedSeconds) % (totalMs / 1000L).toInt().coerceAtLeast(1)) else 0
     fun heldFraction(): Float? {
         val h = seekHold ?: return null
         val now = SystemClock.elapsedRealtime()
@@ -2084,81 +2229,43 @@ private fun MusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int) {
         if (media != null && media.positionUpdateRealtimeMs >= h.atUptime) return null
         return h.fraction
     }
-    /** Progress 0..1 right now (called in draw, so it moves smoothly every frame). */
+    /** Progress 0..1 right now (called in draw, so the head glow moves smoothly). */
     fun liveFraction(): Float {
         scrub?.let { return it }
         heldFraction()?.let { return it }
         if (totalMs <= 0L) return 0f
-        val pos = if (media != null) media.currentPositionMs(SystemClock.elapsedRealtime())
-        else (44_000L + (SystemClock.elapsedRealtime() - mockStart)) % totalMs
+        val pos = if (media != null) media.currentPositionMs(SystemClock.elapsedRealtime()) else mockS * 1000L
         return (pos.toFloat() / totalMs).coerceIn(0f, 1f)
     }
     val shownElapsedS: Int = when {
         scrub != null -> ((scrub ?: 0f) * totalMs / 1000L).toInt()
         media != null -> (heldFraction()?.let { (it * totalMs).toLong() } ?: positionMs).div(1000L).toInt()
-        else -> mockElapsedSeconds
+        else -> mockS
     }
     val totalS = (totalMs / 1000L).toInt()
 
-    // Knob + halo while scrubbing; fades after release.
+    // Plain white knob, only while dragging.
     val knob = remember { Animatable(0f) }
     LaunchedEffect(scrub != null) {
-        if (scrub != null) knob.animateTo(1f, tween(140)) else knob.animateTo(0f, tween(520))
+        if (scrub != null) knob.animateTo(1f, tween(120)) else knob.animateTo(0f, tween(220))
     }
 
-    // ---- diffuse light ----
-    val touch by IslandController.cardTouch.collectAsState()
-    val lx = remember { Animatable(0f) }
-    val ly = remember { Animatable(0f) }
-    val la = remember { Animatable(0f) }
-    LaunchedEffect(touch, look.musicDiffuse) {
-        val t = touch
-        if (!look.musicDiffuse || t == null) {
-            la.animateTo(0f, tween(300)); return@LaunchedEffect
-        }
-        val x = t.x - origin.x
-        val y = t.y - origin.y
-        if (t.down) {
-            if (la.value < 0.05f) { lx.snapTo(x); ly.snapTo(y) }
-            coroutineScope {
-                launch { lx.animateTo(x, spring(dampingRatio = 0.8f, stiffness = 900f)) }
-                launch { ly.animateTo(y, spring(dampingRatio = 0.8f, stiffness = 900f)) }
-                launch { la.animateTo(1f, tween(180)) }
-            }
-        } else {
-            delay(380) // lingers briefly under the pressed button
-            la.animateTo(0f, tween(650))
-        }
-    }
-
-    // ---- ripples ----
-    val ripple by IslandController.ripple.collectAsState()
-    val rp = remember { Animatable(1f) }
-    val rippleAt = remember { CardOrigin() }
-    LaunchedEffect(ripple?.seq) {
-        val r = ripple ?: return@LaunchedEffect
-        rippleAt.x = r.x - origin.x
-        rippleAt.y = r.y - origin.y
-        rp.snapTo(0f)
-        rp.animateTo(1f, tween(720, easing = FastOutSlowInEasing))
-    }
-
-    // ---- track change: blur out -> swap -> blur in ----
+    // ---- track change: soft crossfade (blur out -> swap -> blur in) ----
     val face = TrackFace(media?.title ?: "Cruel Summer", media?.artist ?: "Taylor Swift", media?.art)
     var shownFace by remember { mutableStateOf(face) }
-    val faceBlur = remember { Animatable(0f) }
+    val faceFade = remember { Animatable(0f) }
     LaunchedEffect(face.title, face.artist, face.art) {
         if (shownFace == face) return@LaunchedEffect
-        if (look.musicTrackBlur && shownFace.title != face.title) {
-            faceBlur.animateTo(1f, tween(170, easing = LinearEasing))
+        if (shownFace.title != face.title) {
+            faceFade.animateTo(1f, tween(170, easing = LinearEasing))
             shownFace = face
-            faceBlur.animateTo(0f, tween(300, easing = FastOutSlowInEasing))
+            faceFade.animateTo(0f, tween(300, easing = FastOutSlowInEasing))
         } else {
             shownFace = face
         }
     }
 
-    // ---- queue ----
+    // ---- queue (next 4 songs) ----
     val queue: List<IslandQueueItem> = when {
         !look.musicQueue -> emptyList()
         media != null -> media.queue
@@ -2172,381 +2279,341 @@ private fun MusicContent(media: IslandMediaInfo?, mockElapsedSeconds: Int) {
         onDispose { IslandController.setQueueRects(emptyMap()) }
     }
     DisposableEffect(Unit) {
-        onDispose { IslandController.setSeekRect(null) }
+        onDispose {
+            IslandController.setSeekRect(null)
+            IslandController.clearButtonRect(IslandButton.LIKE)
+            IslandController.clearButtonRect(IslandButton.OUTPUT)
+        }
     }
 
     val canLike = media == null || media.likeAction != null
     val canSeek = media == null || media.canSeek
+    val touchPad = with(density) { 8.dp.toPx() }
 
-    BoxWithConstraints(
-        Modifier
-            .fillMaxSize()
-            .onGloballyPositioned {
-                val p = it.boundsInWindow()
-                origin.x = p.left
-                origin.y = p.top
-            }
-    ) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         val wPx = constraints.maxWidth.toFloat()
         val hPx = constraints.maxHeight.toFloat()
         val showQueue = queue.isNotEmpty()
-        val queueRowPx = if (showQueue) IslandLayout.queueRowHeightPx(wPx, d) else 0f
-        val thumbPx = IslandLayout.queueThumbPx(wPx, d)
-        val baseH = with(density) { (hPx - queueRowPx).coerceAtLeast(0f).toDp() }
-        // Everything scales a little with the card's height from Layout (180 dp = design size).
-        val k = (baseH.value / 180f).coerceIn(0.82f, 1.15f)
+        val queueRowPx = if (showQueue) IslandLayout.queueRowHeightPx(wPx, density.density) else 0f
+        val baseHPx = (hPx - queueRowPx).coerceAtLeast(1f)
+        val sx = wPx / Exact.W
+        val sy = baseHPx / Exact.H
+        val sc = min(sx, sy).coerceAtLeast(0.01f)
+        fun xOf(v: Float) = v * sx
+        fun yOf(v: Float) = v * sy
+        fun dpOf(px: Float): Dp = with(density) { px.toDp() }
+        fun spOf(px: Float): TextUnit = with(density) { px.toSp() }
+        fun Modifier.at(xPx: Float, yPx: Float) = this.offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) }
 
-        // 1) Ambient: drifting colour blobs (aurora), dark scrim at the top for text, inner rim glow.
+        // Glass shading over the card's blur: darker top-left, the wallpaper shows more toward the bottom.
         Canvas(Modifier.fillMaxSize()) {
-            val t = clock.value / 1000f
-            if (look.musicAmbient) {
-                val a = 0.35f + 0.5f * glow
-                val w = size.width
-                val h = size.height
-                val blobs = listOf(
-                    Triple(c0, Offset(w * (0.22f + 0.10f * sin(t * 0.31f)), h * (0.86f + 0.06f * sin(t * 0.43f))), 0.78f),
-                    Triple(c1, Offset(w * (0.78f + 0.09f * sin(t * 0.27f + 1.7f)), h * (0.74f + 0.08f * sin(t * 0.36f + 0.6f))), 0.70f),
-                    Triple(c2, Offset(w * (0.50f + 0.16f * sin(t * 0.21f + 3.1f)), h * (1.02f + 0.05f * sin(t * 0.33f + 2.2f))), 0.66f)
+            drawRect(
+                Brush.linearGradient(
+                    0f to Color.Black.copy(alpha = 0.42f),
+                    0.55f to Color.Black.copy(alpha = 0.18f),
+                    1f to Color.Transparent,
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height)
                 )
-                blobs.forEach { (col, c, rr) ->
-                    val r = max(w, h) * rr
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            0f to col.copy(alpha = a),
-                            0.45f to col.copy(alpha = a * 0.45f),
-                            1f to Color.Transparent,
-                            center = c, radius = r
-                        ),
-                        radius = r, center = c
-                    )
-                }
-                // Black at the top (keeps the title readable), glow rising from the bottom.
-                drawRect(
-                    Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = 0.72f),
-                        0.42f to Color.Black.copy(alpha = 0.38f),
-                        0.75f to Color.Transparent,
-                        endY = h
-                    )
-                )
-            }
-            if (look.musicRim) {
-                // Soft coloured rim INSIDE the card edge: three insets, fading inward.
-                val rimA = 0.22f + 0.4f * glow
-                val brush = Brush.sweepGradient(listOf(c0, c1, c2, c0), center = Offset(size.width / 2f, size.height / 2f))
-                for (i in 0 until 3) {
-                    val inset = (1f + i * 2.5f) * d
-                    val sw = (2f + i * 2.5f) * d
-                    val cr = (cornerPx - inset).coerceAtLeast(0f)
-                    drawRoundRect(
-                        brush = brush,
-                        topLeft = Offset(inset, inset),
-                        size = Size(size.width - 2 * inset, size.height - 2 * inset),
-                        cornerRadius = CornerRadius(cr, cr),
-                        style = Stroke(width = sw),
-                        alpha = rimA * (0.55f - i * 0.16f)
-                    )
-                }
-            }
+            )
         }
 
-        // 2) Diffuse light + ripple (under the content).
-        Canvas(Modifier.fillMaxSize()) {
-            val a = la.value
-            if (a > 0.01f) {
-                val c = Offset(lx.value, ly.value)
-                val r = 70f * d
-                val col = lerp(Color.White, c0, 0.55f)
-                drawCircle(
-                    Brush.radialGradient(
-                        0f to col.copy(alpha = (0.35f + 0.3f * glow) * a),
-                        1f to Color.Transparent,
-                        center = c, radius = r
-                    ),
-                    radius = r, center = c
-                )
-            }
-            val p = rp.value
-            if (look.musicRipple && p < 1f) {
-                val c = Offset(rippleAt.x, rippleAt.y)
-                val r = (18f + 60f * p) * d
-                val fade = (1f - p)
-                drawCircle(
-                    color = lerp(Color.White, c1, 0.45f).copy(alpha = (0.55f + 0.35f * glow) * fade),
-                    radius = r, center = c,
-                    style = Stroke(width = (3f * fade + 0.8f) * d)
-                )
-                drawCircle(
-                    Brush.radialGradient(
-                        0f to c0.copy(alpha = 0.35f * glow * fade),
-                        1f to Color.Transparent,
-                        center = c, radius = r
-                    ),
-                    radius = r, center = c
-                )
-            }
+        val faceLayer = Modifier.graphicsLayer {
+            val b = faceFade.value
+            alpha = 1f - 0.85f * b
+            val px = 12f * density.density * b
+            renderEffect = if (px > 0.5f) BlurEffect(px, px, TileMode.Decal) else null
         }
 
-        Column(Modifier.fillMaxSize()) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .height(baseH)
-                    .padding(start = 18.dp, end = 18.dp, top = (16f * k).dp, bottom = (8f * k).dp),
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-                // Header: art + title/artist (blur crossfade on track change) + source app icon.
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Row(
-                        Modifier
-                            .weight(1f)
-                            .graphicsLayer {
-                                val b = faceBlur.value
-                                alpha = 1f - 0.85f * b
-                                val px = 14f * d * b
-                                renderEffect = if (px > 0.5f) BlurEffect(px, px, TileMode.Decal) else null
-                            },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val artDp = 56f * k
-                        Box(
-                            Modifier.drawBehind {
-                                // Coloured glow behind the album art (drawn outside its bounds, inside the card).
-                                val r = size.minDimension * 0.95f
-                                drawCircle(
-                                    Brush.radialGradient(
-                                        0f to c0.copy(alpha = 0.25f + 0.45f * glow),
-                                        1f to Color.Transparent,
-                                        center = center, radius = r
-                                    ),
-                                    radius = r, center = center
-                                )
-                            }
-                        ) { AlbumArt(shownFace.art, sizeDp = artDp, radiusDp = 12f * k) }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = shownFace.title,
-                                color = IslandSpec.TextPrimary,
-                                fontSize = (18f * k).sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = shownFace.artist,
-                                color = Color.White.copy(alpha = 0.66f),
-                                fontSize = (14f * k).sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    val icon = media?.appIcon
-                    if (icon != null) {
-                        Image(bitmap = icon, contentDescription = null, modifier = Modifier.size((24f * k).dp).clip(CircleShape))
-                    } else {
-                        Box(
-                            Modifier.size((24f * k).dp).clip(CircleShape).background(IslandSpec.MusicGreen),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.MusicNote, null, tint = Color.Black, modifier = Modifier.size((15f * k).dp))
-                        }
-                    }
-                }
-
-                // Progress row: elapsed | bar (fill + bloom + comet + scrub knob) | total.
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        formatClock(shownElapsedS.coerceAtLeast(0)), color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 11.sp, style = DigitsStyle
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Canvas(
-                        Modifier
-                            .weight(1f)
-                            .height(18.dp)
-                            .onGloballyPositioned {
-                                if (canSeek) IslandController.setSeekRect(it.boundsInWindow())
-                                else IslandController.setSeekRect(null)
-                            }
-                    ) {
-                        clock.value // redraw every frame while playing
-                        knob.value
-                        val f = liveFraction()
-                        val y = size.height / 2f
-                        val th = 4f * d
-                        val x = size.width * f
-                        drawLine(Color.White.copy(alpha = 0.18f), Offset(0f, y), Offset(size.width, y), th, StrokeCap.Round)
-                        if (x > 0.5f) {
-                            val fill = Brush.horizontalGradient(listOf(c1, c0, lerp(c0, Color.White, 0.35f)), endX = x.coerceAtLeast(1f))
-                            // Bloom: wide faint strokes under the fill.
-                            drawLine(fill, Offset(0f, y), Offset(x, y), th * 3.2f, StrokeCap.Round, alpha = 0.16f * glow)
-                            drawLine(fill, Offset(0f, y), Offset(x, y), th * 1.9f, StrokeCap.Round, alpha = 0.30f * glow)
-                            drawLine(fill, Offset(0f, y), Offset(x, y), th, StrokeCap.Round)
-                        }
-                        if (look.musicChase && knob.value < 0.99f) {
-                            // Comet: bright head with a fading tail.
-                            val ca = 1f - knob.value
-                            val tail = 46f * d
-                            drawLine(
-                                Brush.horizontalGradient(
-                                    0f to Color.Transparent,
-                                    1f to lerp(c0, Color.White, 0.5f).copy(alpha = 0.9f * ca),
-                                    startX = x - tail, endX = x
-                                ),
-                                Offset((x - tail).coerceAtLeast(0f), y), Offset(x, y), th * 1.3f, StrokeCap.Round
-                            )
-                            val r = (10f + 6f * glow) * d
-                            drawCircle(
-                                Brush.radialGradient(
-                                    0f to Color.White.copy(alpha = 0.95f * ca),
-                                    0.25f to lerp(c0, Color.White, 0.3f).copy(alpha = 0.75f * ca),
-                                    1f to Color.Transparent,
-                                    center = Offset(x, y), radius = r
-                                ),
-                                radius = r, center = Offset(x, y)
-                            )
-                        }
-                        val kv = knob.value
-                        if (kv > 0.01f) {
-                            val hr = 22f * d
-                            drawCircle(
-                                Brush.radialGradient(
-                                    0f to Color.White.copy(alpha = 0.55f * kv),
-                                    0.4f to lerp(Color.White, c0, 0.5f).copy(alpha = 0.3f * kv),
-                                    1f to Color.Transparent,
-                                    center = Offset(x, y), radius = hr
-                                ),
-                                radius = hr, center = Offset(x, y)
-                            )
-                            drawCircle(Color.White.copy(alpha = kv), radius = 7f * d, center = Offset(x, y))
-                        }
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        if (totalS > 0) formatClock(totalS) else "--:--", color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 11.sp, style = DigitsStyle
-                    )
-                }
-
-                // Controls: output | prev | big white play/pause | next | add.
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Rounded.SpeakerGroup, null, tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size((24f * k).dp).reportButton(IslandButton.OUTPUT, touchPad)
-                    )
-                    Icon(
-                        Icons.Rounded.SkipPrevious, null, tint = Color.White,
-                        modifier = Modifier.size((34f * k).dp).reportButton(IslandButton.PREV, touchPad)
-                    )
-                    Box(
-                        Modifier
-                            .size((54f * k).dp)
-                            .drawBehind {
-                                val r = size.minDimension * 0.85f
-                                drawCircle(
-                                    Brush.radialGradient(
-                                        0f to lerp(Color.White, c0, 0.4f).copy(alpha = 0.35f * glow),
-                                        1f to Color.Transparent,
-                                        center = center, radius = r
-                                    ),
-                                    radius = r, center = center
-                                )
-                            }
-                            .clip(CircleShape)
-                            .background(Color.White)
-                            .reportButton(IslandButton.PLAY_PAUSE, touchPad),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null,
-                            tint = Color(0xFF111114), modifier = Modifier.size((30f * k).dp)
-                        )
-                    }
-                    Icon(
-                        Icons.Rounded.SkipNext, null, tint = Color.White,
-                        modifier = Modifier.size((34f * k).dp).reportButton(IslandButton.NEXT, touchPad)
-                    )
-                    if (canLike) {
-                        Icon(
-                            Icons.Rounded.AddCircleOutline, null, tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size((24f * k).dp).reportButton(IslandButton.LIKE, touchPad)
-                        )
-                    } else {
-                        // No like / add action in this app: the button is hidden (space kept so play stays centred).
-                        DisposableEffect(Unit) {
-                            IslandController.clearButtonRect(IslandButton.LIKE)
-                            onDispose { }
-                        }
-                        Spacer(Modifier.size((24f * k).dp))
-                    }
-                }
-            }
-
-            if (showQueue) {
-                val thumbDp = with(density) { thumbPx.toDp() }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(start = 18.dp, end = 18.dp, top = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(IslandLayout.QUEUE_GAP_DP.dp)
-                ) {
-                    queue.forEach { item ->
-                        Box(
-                            Modifier
-                                .size(thumbDp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .onGloballyPositioned {
-                                    queueRects[item.id] = it.boundsInWindow()
-                                    IslandController.setQueueRects(queueRects)
-                                }
-                        ) {
-                            val art = item.art
-                            if (art != null) {
-                                Image(art, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                            } else {
-                                val mockIdx = MockQueue.indexOfFirst { it.id == item.id }
-                                Box(
-                                    Modifier.fillMaxSize().background(
-                                        if (mockIdx >= 0) MockQueueBrushes[mockIdx]
-                                        else Brush.linearGradient(listOf(Color(0xFF3A3A3C), Color(0xFF151517)))
-                                    ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (mockIdx < 0) {
-                                        Icon(
-                                            Icons.Rounded.MusicNote, null, tint = Color.White.copy(alpha = 0.6f),
-                                            modifier = Modifier.size(thumbDp * 0.4f)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Handle bar at the bottom centre.
+        // ---- header: art, title + artist, app circle ----
+        val artPx = Exact.ART * sc
         Box(
             Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 6.dp)
-                .width(34.dp)
-                .height(4.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(Color.White.copy(alpha = 0.28f))
-        )
+                .at(xOf(Exact.ART_X), yOf(Exact.ART_CY) - artPx / 2f)
+                .then(faceLayer)
+        ) { AlbumArt(shownFace.art, sizeDp = dpOf(artPx).value, radiusDp = dpOf(Exact.ART_R * sc).value) }
+
+        val iconPx = Exact.ICON * sc
+        val textLeft = xOf(Exact.TEXT_X)
+        val textRight = xOf(Exact.ICON_X) - 12f * sc
+        val textBoxH = 120f * sc
+        Box(
+            Modifier
+                .at(textLeft, yOf(Exact.TEXT_CY) - textBoxH / 2f)
+                .size(dpOf((textRight - textLeft).coerceAtLeast(1f)), dpOf(textBoxH))
+                .then(faceLayer),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Column {
+                Text(
+                    text = shownFace.title,
+                    color = Color.White,
+                    fontSize = spOf(Exact.TITLE * sc),
+                    lineHeight = spOf(Exact.TITLE * sc * 1.18f),
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(dpOf(Exact.TEXT_GAP * sc)))
+                Text(
+                    text = shownFace.artist,
+                    color = Color.White.copy(alpha = 0.82f),
+                    fontSize = spOf(Exact.ARTIST * sc),
+                    lineHeight = spOf(Exact.ARTIST * sc * 1.18f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Box(
+            Modifier
+                .at(xOf(Exact.ICON_X), yOf(Exact.ICON_CY) - iconPx / 2f)
+                .size(dpOf(iconPx))
+                .clip(CircleShape)
+                .background(if (media?.appGlyph == null && media?.appIcon != null) Color.Transparent else Color.White),
+            contentAlignment = Alignment.Center
+        ) {
+            val glyph = media?.appGlyph
+            val icon = media?.appIcon
+            when {
+                glyph != null -> Image(
+                    bitmap = glyph, contentDescription = null,
+                    colorFilter = ColorFilter.tint(ExactGlyphDark),
+                    modifier = Modifier.fillMaxSize()
+                )
+                icon != null -> Image(bitmap = icon, contentDescription = null, modifier = Modifier.fillMaxSize())
+                else -> Icon(Icons.Rounded.MusicNote, null, tint = ExactGlyphDark, modifier = Modifier.size(dpOf(iconPx * 0.55f)))
+            }
+        }
+
+        // ---- progress row ----
+        val timeBoxH = 34f * sc
+        val barCy = yOf(Exact.BAR_CY)
+        Box(
+            Modifier.at(xOf(Exact.TIME_L), barCy - timeBoxH / 2f).size(dpOf(xOf(Exact.BAR_X0 - Exact.TIME_L) - 4f * sc), dpOf(timeBoxH)),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Text(
+                exactClock(shownElapsedS.coerceAtLeast(0)), color = Color.White.copy(alpha = 0.9f),
+                fontSize = spOf(Exact.TIME * sc), fontWeight = FontWeight.Medium, style = DigitsStyle, maxLines = 1
+            )
+        }
+        val totalBoxW = xOf(Exact.TIME_R - Exact.BAR_X1) - 4f * sc
+        Box(
+            Modifier.at(xOf(Exact.TIME_R) - totalBoxW, barCy - timeBoxH / 2f).size(dpOf(totalBoxW), dpOf(timeBoxH)),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Text(
+                if (totalS > 0) exactClock(totalS) else "--:--", color = Color.White.copy(alpha = 0.9f),
+                fontSize = spOf(Exact.TIME * sc), fontWeight = FontWeight.Medium, style = DigitsStyle, maxLines = 1
+            )
+        }
+        val barW = xOf(Exact.BAR_X1 - Exact.BAR_X0)
+        val barBoxH = 30f * sc
+        Canvas(
+            Modifier
+                .at(xOf(Exact.BAR_X0), barCy - barBoxH / 2f)
+                .size(dpOf(barW), dpOf(barBoxH))
+                .onGloballyPositioned {
+                    if (canSeek) IslandController.setSeekRect(it.boundsInWindow()) else IslandController.setSeekRect(null)
+                }
+        ) {
+            clock.value // redraw every frame while playing
+            val f = liveFraction()
+            val y = size.height / 2f
+            val th = Exact.BAR_T * sc
+            val x = size.width * f
+            drawLine(Color.White.copy(alpha = 0.22f), Offset(0f, y), Offset(size.width, y), th, StrokeCap.Round)
+            if (x > 0.5f) {
+                // Soft pink halo trailing the head (as in the image), faded in over the first few px.
+                val haloA = (x / (60f * sc)).coerceIn(0f, 1f)
+                val hc = Offset((x - 45f * sc).coerceAtLeast(0f), y)
+                scale(scaleX = 1f, scaleY = 0.22f, pivot = hc) {
+                    val r = 62f * sc
+                    drawCircle(
+                        Brush.radialGradient(
+                            0f to ExactHalo.copy(alpha = 0.7f * haloA),
+                            1f to Color.Transparent,
+                            center = hc, radius = r
+                        ),
+                        radius = r, center = hc
+                    )
+                }
+                drawLine(
+                    Brush.horizontalGradient(listOf(ExactFillStart, Color.White), startX = 0f, endX = x.coerceAtLeast(1f)),
+                    Offset(0f, y), Offset(x, y), th * 1.08f, StrokeCap.Round
+                )
+                // Bright core at the head.
+                val cc = Offset((x - 8f * sc).coerceAtLeast(0f), y)
+                scale(scaleX = 1f, scaleY = 0.34f, pivot = cc) {
+                    val r = 22f * sc
+                    drawCircle(
+                        Brush.radialGradient(
+                            0f to Color.White.copy(alpha = 0.85f * haloA),
+                            1f to Color.Transparent,
+                            center = cc, radius = r
+                        ),
+                        radius = r, center = cc
+                    )
+                }
+            }
+            val kv = knob.value
+            if (kv > 0.01f) drawCircle(Color.White.copy(alpha = kv), radius = 9f * sc, center = Offset(x, y))
+        }
+
+        // ---- controls row ----
+        val cy = yOf(Exact.CTRL_CY)
+        val ctrlBox = 60f * sc
+        fun Modifier.ctrlAt(cxImg: Float, boxPx: Float = ctrlBox) =
+            this.at(xOf(cxImg) - boxPx / 2f, cy - boxPx / 2f).size(dpOf(boxPx))
+
+        Canvas(Modifier.ctrlAt(Exact.OUT_CX).reportButton(IslandButton.OUTPUT, touchPad)) {
+            drawOutputDevice(center, sc)
+        }
+        Canvas(Modifier.ctrlAt(Exact.PREV_CX).reportButton(IslandButton.PREV, touchPad)) {
+            drawSkip(center, sc, next = false)
+        }
+        val playPx = Exact.PLAY * sc
+        Box(
+            Modifier
+                .ctrlAt(Exact.PLAY_CX, playPx)
+                .clip(CircleShape)
+                .background(ExactPlayWhite)
+                .reportButton(IslandButton.PLAY_PAUSE, touchPad)
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val c = center
+                val glyph = ExactGlyphDark.copy(alpha = 0.45f)
+                if (playing) {
+                    val bw = 7f * sc
+                    val bh = 32f * sc
+                    for (dx in listOf(-10f * sc, 10f * sc)) {
+                        drawLine(glyph, Offset(c.x + dx, c.y - bh / 2f + bw / 2f), Offset(c.x + dx, c.y + bh / 2f - bw / 2f), bw, StrokeCap.Round)
+                    }
+                } else {
+                    val p = Path().apply {
+                        moveTo(c.x - 10f * sc, c.y - 15f * sc)
+                        lineTo(c.x + 15f * sc, c.y)
+                        lineTo(c.x - 10f * sc, c.y + 15f * sc)
+                        close()
+                    }
+                    drawPath(p, glyph)
+                    drawPath(p, glyph, style = Stroke(width = 4f * sc, join = StrokeJoin.Round))
+                }
+            }
+        }
+        Canvas(Modifier.ctrlAt(Exact.NEXT_CX).reportButton(IslandButton.NEXT, touchPad)) {
+            drawSkip(center, sc, next = true)
+        }
+        if (canLike) {
+            Canvas(Modifier.ctrlAt(Exact.ADD_CX).reportButton(IslandButton.LIKE, touchPad)) {
+                val c = center
+                val sw = 4f * sc
+                drawCircle(Color.White, radius = 22f * sc, center = c, style = Stroke(sw))
+                val a = 12f * sc
+                drawLine(Color.White, Offset(c.x - a, c.y), Offset(c.x + a, c.y), sw, StrokeCap.Round)
+                drawLine(Color.White, Offset(c.x, c.y - a), Offset(c.x, c.y + a), sw, StrokeCap.Round)
+            }
+        } else {
+            DisposableEffect(Unit) {
+                IslandController.clearButtonRect(IslandButton.LIKE)
+                onDispose { }
+            }
+        }
+
+        // ---- next 4 songs ----
+        if (showQueue) {
+            val thumbPx = IslandLayout.queueThumbPx(wPx, density.density)
+            val pad = wPx * IslandLayout.EXACT_QUEUE_PAD
+            val gap = wPx * IslandLayout.EXACT_QUEUE_GAP
+            val radius = dpOf(thumbPx * 19f / 139f)
+            queue.take(4).forEachIndexed { i, item ->
+                Box(
+                    Modifier
+                        .at(pad + i * (thumbPx + gap), baseHPx)
+                        .size(dpOf(thumbPx))
+                        .clip(RoundedCornerShape(radius))
+                        .onGloballyPositioned {
+                            queueRects[item.id] = it.boundsInWindow()
+                            IslandController.setQueueRects(queueRects)
+                        }
+                ) {
+                    val art = item.art
+                    if (art != null) {
+                        Image(art, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    } else {
+                        val mockIdx = MockQueue.indexOfFirst { it.id == item.id }
+                        Box(
+                            Modifier.fillMaxSize().background(
+                                if (mockIdx >= 0) MockQueueColors[mockIdx] else Color(0xFF2C2C2E)
+                            ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (mockIdx < 0) {
+                                Icon(
+                                    Icons.Rounded.MusicNote, null, tint = Color.White.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(dpOf(thumbPx * 0.4f))
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/** Mock next-songs row for the "Music (with queue)" preview (thumbnails drawn from gradients). */
+/** Time as in the image: two-digit minutes ("00:49", "02:58"); hours when needed. */
+private fun exactClock(totalSeconds: Int): String {
+    val h = totalSeconds / 3600
+    val m = (totalSeconds / 60) % 60
+    val sec = totalSeconds % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
+}
+
+/** Output-device mark from the image: a phone outline with a foot, and a speaker (small dot + ring). */
+private fun DrawScope.drawOutputDevice(c: Offset, s: Float) {
+    val w = Color.White
+    val sw = 4.2f * s
+    fun p(x: Float, y: Float) = Offset(c.x + x * s, c.y + y * s)
+    // phone / screen: open on the right where the speaker overlaps it
+    val phone = Path().apply {
+        moveTo(c.x - 9.5f * s, c.y - 21.5f * s)
+        lineTo(c.x - 18f * s, c.y - 21.5f * s)
+        quadraticTo(c.x - 21.5f * s, c.y - 21.5f * s, c.x - 21.5f * s, c.y - 18f * s)
+        lineTo(c.x - 21.5f * s, c.y + 7f * s)
+        quadraticTo(c.x - 21.5f * s, c.y + 10.5f * s, c.x - 18f * s, c.y + 10.5f * s)
+        lineTo(c.x - 7.5f * s, c.y + 10.5f * s)
+    }
+    drawPath(phone, w, style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    drawLine(w, p(-15.5f, 20f), p(-8.5f, 20f), 3.4f * s, StrokeCap.Round)
+    // speaker
+    drawRoundRect(
+        w, topLeft = p(-2.5f, -20f), size = Size(24f * s, 40f * s),
+        cornerRadius = CornerRadius(5f * s, 5f * s), style = Stroke(sw)
+    )
+    drawCircle(w, radius = 3.6f * s, center = p(9.5f, -10.5f))
+    drawCircle(w, radius = 6.4f * s, center = p(9.5f, 8f), style = Stroke(3.6f * s))
+}
+
+/** Previous / next mark from the image: a rounded bar and a filled rounded triangle. */
+private fun DrawScope.drawSkip(c: Offset, s: Float, next: Boolean) {
+    val w = Color.White
+    val dir = if (next) -1f else 1f // drawn for "previous", mirrored for "next"
+    fun x(v: Float) = c.x + dir * v * s
+    drawLine(w, Offset(x(-12.5f), c.y - 13f * s), Offset(x(-12.5f), c.y + 12f * s), 6f * s, StrokeCap.Round)
+    val tri = Path().apply {
+        moveTo(x(-6.5f), c.y - 0.5f * s)
+        lineTo(x(13.5f), c.y - 14.5f * s)
+        lineTo(x(13.5f), c.y + 13.5f * s)
+        close()
+    }
+    drawPath(tri, w)
+    drawPath(tri, w, style = Stroke(width = 3.2f * s, join = StrokeJoin.Round))
+}
+
+/** Mock next-songs row for the "Music (with queue)" preview (solid-colour placeholders). */
 private val MockQueue = listOf(
     IslandQueueItem(-101L, "Mock 1", null),
     IslandQueueItem(-102L, "Mock 2", null),
@@ -2554,11 +2621,11 @@ private val MockQueue = listOf(
     IslandQueueItem(-104L, "Mock 4", null)
 )
 
-private val MockQueueBrushes = listOf(
-    Brush.linearGradient(listOf(Color(0xFFFF7A59), Color(0xFF8E2DE2))),
-    Brush.linearGradient(listOf(Color(0xFF00C6FF), Color(0xFF0072FF))),
-    Brush.linearGradient(listOf(Color(0xFFF7D96B), Color(0xFFE0457B))),
-    Brush.linearGradient(listOf(Color(0xFF43E97B), Color(0xFF1B6B5A)))
+private val MockQueueColors = listOf(
+    Color(0xFFE8552E),
+    Color(0xFF4FC3D9),
+    Color(0xFFA996E8),
+    Color(0xFF6FA8DC)
 )
 
 // ---- Second-activity bubble ------------------------------------------------------------------
