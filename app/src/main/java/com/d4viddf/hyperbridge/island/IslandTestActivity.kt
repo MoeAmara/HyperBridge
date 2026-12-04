@@ -343,6 +343,7 @@ private fun MusicStylePicker() {
     }
     if (l.musicStyle == 2) {
         CalRow("Glow strength", l.musicClassicGlow * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicClassicGlow = it / 100f)) }
+        CalRow("Motion (0 = still)", l.musicClassicMotion * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicClassicMotion = it / 100f)) }
     }
 }
 
@@ -357,8 +358,8 @@ private fun MusicCardSection() {
     }
     Text("Music card", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
     Text(
-        "Exact = the card from your image. Classic = the old card. Classic Glow = the old black card with a " +
-            "slightly stronger album-colour glow. Try \"Music (with queue)\" above to see it without real playback. " +
+        "Exact = the card from your image, lightly tinted by the cover; extras below are optional. Classic = the old card. " +
+            "Classic Glow = the old black card with luminous cover colours moving like water. Try \"Music (with queue)\" above to see it without real playback. " +
             "The next-songs row (Exact only) appears when the music app shares its queue.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -374,6 +375,15 @@ private fun MusicCardSection() {
         }
         Toggle("Drag the bar to seek", l.musicScrub) { l.copy(musicScrub = it) }
         Toggle("Next songs row (queue)", l.musicQueue) { l.copy(musicQueue = it) }
+        Toggle("Blur crossfade on track change", l.musicTrackBlur) { l.copy(musicTrackBlur = it) }
+        Text("Extras (optional)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        CalRow("Glow intensity", l.musicGlow * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicGlow = it / 100f)) }
+        CalRow("Colourfulness", l.musicColour * 100f, 0f, 100f, 5f, "%") { set(l.copy(musicColour = it / 100f)) }
+        Toggle("Colour aurora (album colours drifting)", l.musicAmbient) { l.copy(musicAmbient = it) }
+        Toggle("Soft colour rim inside the card", l.musicRim) { l.copy(musicRim = it) }
+        Toggle("Chase light (comet on the bar)", l.musicChase) { l.copy(musicChase = it) }
+        Toggle("Light under the finger", l.musicDiffuse) { l.copy(musicDiffuse = it) }
+        Toggle("Ripple on button tap", l.musicRipple) { l.copy(musicRipple = it) }
     }
 }
 

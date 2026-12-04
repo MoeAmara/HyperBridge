@@ -51,6 +51,8 @@ data class IslandMediaInfo(
     val palette: List<Color> = emptyList(),
     /** The app's own like / add-to-library custom action (null = button hidden). */
     val likeAction: String? = null,
+    /** Is the playing song already in the library? true = show a check, false = "+", null = unknown ("+"). */
+    val liked: Boolean? = null,
     /** Inspector: raw session facts. */
     val debug: String = ""
 ) {
@@ -66,7 +68,13 @@ data class IslandMediaInfo(
 }
 
 /** One upcoming song in the queue. */
-data class IslandQueueItem(val id: Long, val title: String, val art: ImageBitmap?)
+data class IslandQueueItem(
+    val id: Long,
+    val title: String,
+    val art: ImageBitmap?,
+    /** Stable per-song identity (mediaId, else art URI, else title + subtitle) + slot; used as the Compose key. */
+    val key: String = id.toString()
+)
 
 /** Holds the controller of the session being shown, for the card's buttons. */
 object IslandMedia {
@@ -194,19 +202,60 @@ object IslandMedia {
     }
 }
 
-private val LIKE_WORDS = Regex(
-    "like|heart|thumb_?up|thumbs_?up|favou?rite|fav|save|library|add|collect|love|" +
-        "\u0623\u0639\u062c\u0628|\u0625\u0639\u062c\u0627\u0628|\u0645\u0641\u0636\u0644|\u062d\u0641\u0638|\u0625\u0636\u0627\u0641\u0629|\u0627\u0636\u0627\u0641\u0629|\u0645\u0643\u062a\u0628\u0629",
+
+/** Words of the like family (add AND remove forms); strong ones beat a generic "add". */
+private val LIKE_FAMILY = Regex(
+    "like|heart|thumb_?up|thumbs_?up|favou?rite|fav|save|saved|library|collection|add|remove|unlike|love|" +
+        "\u0623\u0639\u062c\u0628|\u0625\u0639\u062c\u0627\u0628|\u0645\u0641\u0636\u0644|\u062d\u0641\u0638|" +
+        "\u0625\u0636\u0627\u0641\u0629|\u0627\u0636\u0627\u0641\u0629|\u0645\u0643\u062a\u0628\u0629|" +
+        "\u0625\u0632\u0627\u0644\u0629|\u0627\u0632\u0627\u0644\u0629|\u062d\u0630\u0641",
     RegexOption.IGNORE_CASE
 )
-private val NOT_LIKE_WORDS = Regex("dislike|thumb_?down|thumbs_?down|unlike|remove|shuffle|repeat|speed", RegexOption.IGNORE_CASE)
+private val LIKE_STRONG = Regex("like|heart|favou?rite|library|collection|saved|love|\u0645\u0643\u062a\u0628\u0629|\u0645\u0641\u0636\u0644|\u0625\u0639\u062c\u0627\u0628", RegexOption.IGNORE_CASE)
+private val LIKE_EXCLUDE = Regex("dislike|thumb_?down|thumbs_?down|shuffle|repeat|speed|playlist|queue|radio|skip|seek|rewind|forward", RegexOption.IGNORE_CASE)
+/** Wording of an action that UNDOES a like (so the song is liked now). */
+private val LIKE_REMOVE = Regex(
+    "remove|unlike|unsave|unheart|unfav|delete|" +
+        "\u0625\u0632\u0627\u0644\u0629|\u0627\u0632\u0627\u0644\u0629|\u062d\u0630\u0641|\u0625\u0644\u063a\u0627\u0621|\u0627\u0644\u063a\u0627\u0621",
+    RegexOption.IGNORE_CASE
+)
+/** Wording of an action that ADDS a like (so the song is not liked now). */
+private val LIKE_ADD = Regex(
+    "\\badd|save to|^save|_save|\\blike\\b|thumb_?up|" +
+        "\u0625\u0636\u0627\u0641\u0629|\u0627\u0636\u0627\u0641\u0629|\u062d\u0641\u0638",
+    RegexOption.IGNORE_CASE
+)
+/** Icon resource names that mean "already liked" / "not liked". */
+private val ICON_ON = Regex("filled|fill\\b|_on\\b|_on_|selected|checked|check|active|added|liked|saved|solid|full|done", RegexOption.IGNORE_CASE)
+private val ICON_OFF = Regex("outline|outlined|_off\\b|_off_|empty|border|plus|_add|add_|unliked|unselected", RegexOption.IGNORE_CASE)
+
+/** Text the like classifier reads for one custom action (+ its icon resource name when known). */
+private fun likeText(a: PlaybackState.CustomAction, iconName: String?): String =
+    a.action + " " + a.name + " " + (iconName ?: "")
 
 /** The like / heart / add-to-library custom action of a playback state, if any. */
-internal fun likeActionOf(state: PlaybackState?): PlaybackState.CustomAction? =
-    state?.customActions?.firstOrNull {
-        val text = it.action + " " + it.name
-        LIKE_WORDS.containsMatchIn(text) && !NOT_LIKE_WORDS.containsMatchIn(text)
+internal fun likeActionOf(state: PlaybackState?, iconName: (PlaybackState.CustomAction) -> String? = { null }): PlaybackState.CustomAction? {
+    val cands = state?.customActions?.filter {
+        val t = it.action + " " + it.name
+        LIKE_FAMILY.containsMatchIn(t) && !LIKE_EXCLUDE.containsMatchIn(t)
+    }.orEmpty()
+    return cands.firstOrNull { LIKE_STRONG.containsMatchIn(likeText(it, iconName(it))) } ?: cands.firstOrNull()
+}
+
+/** Like state from the chosen action: its wording first, then its icon name; null = can't tell. */
+internal fun likedStateOf(a: PlaybackState.CustomAction?, iconName: String?): Boolean? {
+    a ?: return null
+    val words = a.action + " " + a.name
+    if (LIKE_REMOVE.containsMatchIn(words)) return true
+    val icon = iconName ?: ""
+    if (icon.isNotEmpty()) {
+        if (ICON_OFF.containsMatchIn(icon)) return false
+        if (ICON_ON.containsMatchIn(icon)) return true
     }
+    if (LIKE_ADD.containsMatchIn(words)) return false
+    if (Regex("\\bliked\\b|\\bsaved\\b|\\badded\\b|in (your )?library", RegexOption.IGNORE_CASE).containsMatchIn(words)) return true
+    return null
+}
 
 internal fun isPlayingState(state: Int?): Boolean = when (state) {
     PlaybackState.STATE_PLAYING,
@@ -241,11 +290,13 @@ class IslandMediaWatcher(private val context: Context) {
     private var cachedPalette: List<Color> = emptyList()
     private val iconCache = HashMap<String, ImageBitmap?>()
     private val glyphCache = HashMap<String, ImageBitmap?>()
-    // Queue thumbnails are cached per queue item id (art is loaded once per song).
-    private val queueArtCache = LinkedHashMap<Long, ImageBitmap?>()
+    // Queue thumbnails are cached per SONG identity (mediaId / art URI / title+subtitle), never per queue
+    // id: some apps reuse or renumber queue ids, which showed one song's art in every box.
+    private val queueArtCache = LinkedHashMap<String, ImageBitmap?>()
     private var queueArtSession: MediaSession.Token? = null
     private val remoteArtLru = android.util.LruCache<String, Bitmap>(48)
-    private val remotePending = HashSet<Long>()
+    private val remotePending = HashSet<String>()
+    private val likeIconNames = HashMap<String, String?>()
     private val remoteArtPool = java.util.concurrent.Executors.newFixedThreadPool(4)
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { list ->
@@ -369,9 +420,17 @@ class IslandMediaWatcher(private val context: Context) {
             queue = nextQueue(c, state),
             canSeek = (state?.actions ?: 0L) and PlaybackState.ACTION_SEEK_TO != 0L,
             palette = cachedPalette,
-            likeAction = likeActionOf(state)?.action,
+            likeAction = likeActionOf(state) { likeIconName(c.packageName, it) }?.action,
+            liked = likedOf(c, state),
             debug = debugOf(c, state)
         )
+    }
+
+    /** Stable identity of one queue entry's song (never the queue id alone). */
+    private fun songKey(desc: android.media.MediaDescription): String {
+        desc.mediaId?.takeIf { it.isNotBlank() }?.let { return "m:$it" }
+        queueArtUriOf(desc)?.let { return "u:$it" }
+        return "t:" + (desc.title ?: "") + "|" + (desc.subtitle ?: "")
     }
 
     /** The 4 songs after the playing one in the app's queue (empty when the app shares no queue). */
@@ -383,27 +442,36 @@ class IslandMediaWatcher(private val context: Context) {
             queueArtCache.clear()
         }
         val activeId = state?.activeQueueItemId ?: MediaSession.QueueItem.UNKNOWN_ID.toLong()
-        val idx = q.indexOfFirst { it.queueId == activeId }
-        // Unknown active item: the queue can't be placed, so the row stays hidden rather than guessing.
+        var idx = q.indexOfFirst { it.queueId == activeId }
+        if (idx < 0) {
+            // No usable active id: find the playing song by identity / title instead of guessing.
+            val md = c.metadata
+            val mediaId = md?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+            val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            idx = q.indexOfFirst { mediaId != null && it.description.mediaId == mediaId }
+            if (idx < 0 && title != null) idx = q.indexOfFirst { it.description.title?.toString() == title }
+        }
+        // Still unknown: the queue can't be placed, so the row stays hidden rather than guessing.
         if (idx < 0) return emptyList()
         val next = q.drop(idx + 1).take(4)
-        val out = next.map { item ->
+        val out = next.mapIndexed { slot, item ->
             val desc = item.description
-            val art: ImageBitmap? = if (queueArtCache.containsKey(item.queueId)) {
-                queueArtCache[item.queueId]
+            val key = songKey(desc)
+            val art: ImageBitmap? = if (queueArtCache.containsKey(key)) {
+                queueArtCache[key]
             } else {
                 val uri = queueArtUriOf(desc)
                 val local = desc.iconBitmap?.let { downscale(it, QUEUE_ART_PX) }
                     ?: uri?.takeIf { !isRemote(it) }?.let { loadUriThumb(it, QUEUE_ART_PX) }
                 when {
-                    local != null -> local.asImageBitmap().also { queueArtCache[item.queueId] = it }
-                    uri != null && isRemote(uri) -> { requestRemoteQueueArt(c.sessionToken, item.queueId, uri); null }
-                    else -> { queueArtCache[item.queueId] = null; null }
+                    local != null -> local.asImageBitmap().also { queueArtCache[key] = it }
+                    uri != null && isRemote(uri) -> { requestRemoteQueueArt(c.sessionToken, key, uri); null }
+                    else -> { queueArtCache[key] = null; null }
                 }
             }
-            IslandQueueItem(item.queueId, desc.title?.toString() ?: "", art)
+            IslandQueueItem(item.queueId, desc.title?.toString() ?: "", art, key = "$slot|$key")
         }
-        while (queueArtCache.size > 32) queueArtCache.remove(queueArtCache.keys.first())
+        while (queueArtCache.size > 48) queueArtCache.remove(queueArtCache.keys.first())
         return out
     }
 
@@ -422,17 +490,17 @@ class IslandMediaWatcher(private val context: Context) {
     private fun isRemote(uri: Uri): Boolean = uri.scheme == "http" || uri.scheme == "https"
 
     /** Downloads http(s) queue art off the main thread (max 4 at once), then refreshes the island. */
-    private fun requestRemoteQueueArt(session: MediaSession.Token, queueId: Long, uri: Uri) {
+    private fun requestRemoteQueueArt(session: MediaSession.Token, songKey: String, uri: Uri) {
         val key = uri.toString()
-        remoteArtLru.get(key)?.let { queueArtCache[queueId] = it.asImageBitmap(); return }
-        synchronized(remotePending) { if (!remotePending.add(queueId)) return }
+        remoteArtLru.get(key)?.let { queueArtCache[songKey] = it.asImageBitmap(); return }
+        synchronized(remotePending) { if (!remotePending.add(key)) return }
         remoteArtPool.execute {
             val bmp = fetchRemoteThumb(key, QUEUE_ART_PX)
             if (bmp != null) remoteArtLru.put(key, bmp)
             handler.post {
-                synchronized(remotePending) { remotePending.remove(queueId) }
+                synchronized(remotePending) { remotePending.remove(key) }
                 if (queueArtSession == session) {
-                    queueArtCache[queueId] = bmp?.asImageBitmap()
+                    queueArtCache[songKey] = bmp?.asImageBitmap()
                     if (bmp != null) reevaluate()
                 }
             }
@@ -475,6 +543,33 @@ class IslandMediaWatcher(private val context: Context) {
         }
     }
 
+    /** Resource entry name of a custom action's icon in the app (e.g. "ic_heart_filled"), cached. */
+    private fun likeIconName(pkg: String, a: PlaybackState.CustomAction): String? {
+        val k = pkg + "#" + a.icon
+        if (likeIconNames.containsKey(k)) return likeIconNames[k]
+        val name = try {
+            if (a.icon == 0) null
+            else context.packageManager.getResourcesForApplication(pkg).getResourceEntryName(a.icon)
+        } catch (_: Exception) { null }
+        likeIconNames[k] = name
+        return name
+    }
+
+    /** Is the playing song in the library? Like action wording / icon first, then the heart rating. */
+    private fun likedOf(c: MediaController, state: PlaybackState?): Boolean? {
+        val a = likeActionOf(state) { likeIconName(c.packageName, it) }
+        likedStateOf(a, a?.let { likeIconName(c.packageName, it) })?.let { return it }
+        return try {
+            val r = c.metadata?.getRating(MediaMetadata.METADATA_KEY_USER_RATING)
+            when {
+                r == null || !r.isRated -> null
+                r.ratingStyle == android.media.Rating.RATING_HEART -> r.hasHeart()
+                r.ratingStyle == android.media.Rating.RATING_THUMB_UP_DOWN -> r.isThumbUp
+                else -> null
+            }
+        } catch (_: Exception) { null }
+    }
+
     private fun debugOf(c: MediaController, state: PlaybackState?): String = try {
         val q = c.queue
         val actions = state?.actions ?: 0L
@@ -491,8 +586,9 @@ class IslandMediaWatcher(private val context: Context) {
                     }
                 } catch (_: Exception) { null }
                 append("  ").append(i).append(". [").append(it.queueId).append("] ").append(d.title ?: "")
-                    .append("  | iconBitmap: ").append(if (d.iconBitmap != null) "y" else "n")
-                    .append(", iconUri: ").append(d.iconUri?.scheme ?: "none")
+                    .append("  | mediaId: ").append(if (d.mediaId.isNullOrBlank()) "n" else "y")
+                    .append(", iconBitmap: ").append(if (d.iconBitmap != null) "y" else "n")
+                    .append(", iconUri: ").append(d.iconUri?.let { u -> (u.scheme ?: "?") + "://" + (u.host ?: "") + "/…/" + (u.lastPathSegment ?: "") } ?: "none")
                     .append(", extrasArtUri: ").append(exUri?.let { u -> Uri.parse(u).scheme ?: "?" } ?: "none")
                     .append(", extras keys: ").append(d.extras?.keySet()?.joinToString(",") ?: "none")
                     .append('\n')
@@ -502,8 +598,17 @@ class IslandMediaWatcher(private val context: Context) {
             append("skipToQueueItem supported: ").append(actions and PlaybackState.ACTION_SKIP_TO_QUEUE_ITEM != 0L).append('\n')
             val ca = state?.customActions.orEmpty()
             append("custom actions: ").append(if (ca.isEmpty()) "none" else ca.size.toString()).append('\n')
-            ca.forEach { append("  • ").append(it.name).append(" (").append(it.action).append(")\n") }
-            append("like button uses: ").append(likeActionOf(state)?.action ?: "nothing (button hidden)")
+            ca.forEach {
+                val icon = likeIconName(c.packageName, it)
+                append("  • ").append(it.name).append(" (").append(it.action).append(")  icon: ").append(icon ?: "?")
+                    .append("  → like-state if used: ").append(likedStateOf(it, icon)?.let { b -> if (b) "liked (✓)" else "not liked (+)" } ?: "unknown")
+                    .append('\n')
+            }
+            val la = likeActionOf(state) { likeIconName(c.packageName, it) }
+            append("like button uses: ").append(la?.action ?: "nothing (button hidden)").append('\n')
+            val rating = try { c.metadata?.getRating(MediaMetadata.METADATA_KEY_USER_RATING) } catch (_: Exception) { null }
+            append("user rating: ").append(rating?.toString() ?: "none").append('\n')
+            append("liked now: ").append(likedOf(c, state)?.let { b -> if (b) "yes (✓)" else "no (+)" } ?: "unknown (+)")
         }
     } catch (e: Exception) {
         "inspector failed: ${e.message}"
