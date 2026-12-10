@@ -229,7 +229,16 @@ data class IslandLook(
     /** Drag on the progress bar to seek ("Exact" card). */
     val musicScrub: Boolean = true,
     /** Row of the next 4 songs (when the app shares its queue; "Exact" card). */
-    val musicQueue: Boolean = true
+    val musicQueue: Boolean = true,
+    // ---- Keyline (Phase 4.8): thin light edge INSIDE the island so it shows over dark apps (like Apple's) ----
+    /** 0 = Always, 1 = Dark mode only, 2 = Off. */
+    val keylineMode: Int = 0,
+    /** Stroke width, dp (0.5..2). */
+    val keylineWidthDp: Float = 0.75f,
+    /** Stroke opacity, 0.05..0.40. */
+    val keylineOpacity: Float = 0.15f,
+    /** Tint the edge with the content colour (call green, timer blue, recorder red, music album colour). */
+    val keylineTint: Boolean = false
 )
 
 /**
@@ -729,7 +738,11 @@ object IslandCalibrationStore {
             musicRipple = p.getBoolean("look.x47.musicRipple", d.musicRipple),
             musicTrackBlur = p.getBoolean("look.x47.musicTrackBlur", d.musicTrackBlur),
             musicScrub = p.getBoolean("look.musicScrub", d.musicScrub),
-            musicQueue = p.getBoolean("look.musicQueue", d.musicQueue)
+            musicQueue = p.getBoolean("look.musicQueue", d.musicQueue),
+            keylineMode = p.getInt("look.keylineMode", d.keylineMode).coerceIn(0, 2),
+            keylineWidthDp = p.getFloat("look.keylineWidthDp", d.keylineWidthDp).coerceIn(0.5f, 2f),
+            keylineOpacity = p.getFloat("look.keylineOpacity", d.keylineOpacity).coerceIn(0.05f, 0.4f),
+            keylineTint = p.getBoolean("look.keylineTint", d.keylineTint)
         )
     }
 
@@ -755,6 +768,10 @@ object IslandCalibrationStore {
             .putBoolean("look.x47.musicTrackBlur", l.musicTrackBlur)
             .putBoolean("look.musicScrub", l.musicScrub)
             .putBoolean("look.musicQueue", l.musicQueue)
+            .putInt("look.keylineMode", l.keylineMode)
+            .putFloat("look.keylineWidthDp", l.keylineWidthDp)
+            .putFloat("look.keylineOpacity", l.keylineOpacity)
+            .putBoolean("look.keylineTint", l.keylineTint)
             .apply()
     }
 
@@ -804,6 +821,8 @@ object IslandCalibrationStore {
             put("musicChase", l.musicChase); put("musicDiffuse", l.musicDiffuse)
             put("musicRipple", l.musicRipple); put("musicTrackBlur", l.musicTrackBlur)
             put("musicScrub", l.musicScrub); put("musicQueue", l.musicQueue)
+            put("keylineMode", l.keylineMode); put("keylineWidthDp", l.keylineWidthDp.toDouble())
+            put("keylineOpacity", l.keylineOpacity.toDouble()); put("keylineTint", l.keylineTint)
         })
         return o.toString(2)
     }
@@ -860,7 +879,11 @@ object IslandCalibrationStore {
             musicRipple = lj.optBoolean("musicRipple", l0.musicRipple),
             musicTrackBlur = lj.optBoolean("musicTrackBlur", l0.musicTrackBlur),
             musicScrub = lj.optBoolean("musicScrub", l0.musicScrub),
-            musicQueue = lj.optBoolean("musicQueue", l0.musicQueue)
+            musicQueue = lj.optBoolean("musicQueue", l0.musicQueue),
+            keylineMode = lj.optInt("keylineMode", l0.keylineMode).coerceIn(0, 2),
+            keylineWidthDp = lj.f("keylineWidthDp", l0.keylineWidthDp).coerceIn(0.5f, 2f),
+            keylineOpacity = lj.f("keylineOpacity", l0.keylineOpacity).coerceIn(0.05f, 0.4f),
+            keylineTint = lj.optBoolean("keylineTint", l0.keylineTint)
         )
         return Triple(c, m, l)
     }

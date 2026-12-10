@@ -1,5 +1,6 @@
 package com.d4viddf.hyperbridge.island
 
+import android.content.res.Configuration
 import android.os.SystemClock
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -99,6 +100,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.layout.boundsInWindow
@@ -808,6 +810,20 @@ fun IslandOverlay(
         null -> IslandSpec.TimerBlue
     }
 
+    // Keyline (Phase 4.8): light edge inside the island, so it reads over dark apps. Dark-only mode
+    // follows the system night mode live (LocalConfiguration updates on a uiMode change).
+    val nightNow = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    val keylineOn = look.keylineMode == 0 || (look.keylineMode == 1 && nightNow)
+    val keylineFade by animateFloatAsState(if (keylineOn) 1f else 0f, tween(260), label = "keyline")
+    val keylineWidthPx = with(density) { look.keylineWidthDp.coerceIn(0.5f, 2f).dp.toPx() }
+    val keylineOpacity = look.keylineOpacity.coerceIn(0.05f, 0.4f)
+    val camDiameterPx = geometry.cameraDiameterPx.coerceAtLeast(1f)
+    val mainKeyline = keylineColour(if (look.keylineTint) keylineTintOf(displayedMode, media) else null, keylineOpacity)
+    val bubbleKeyline = keylineColour(if (look.keylineTint) keylineTintOf((bubble ?: shownBubble)?.kind, media) else null, keylineOpacity)
+    val ghostKeyline = keylineColour(if (look.keylineTint) keylineTintOf(swapping?.mode ?: displayedMode, media) else null, keylineOpacity)
+    /** 0 while the shape is (almost) the camera dot, 1 once it is clearly a pill: no ring around the camera. */
+    fun dotFade(wPx: Float): Float = ((wPx - camDiameterPx * 1.15f) / (camDiameterPx * 0.85f)).coerceIn(0f, 1f)
+
     Box(Modifier.fillMaxSize()) {
         // Soft glow behind the bubble.
         Canvas(Modifier.fillMaxSize()) {
@@ -847,6 +863,12 @@ fun IslandOverlay(
                     clip = true
                 }
                 .background(IslandSpec.Fill)
+                .drawWithContent {
+                    drawContent()
+                    val sz = bAnim.size.value
+                    val grow = ((sz - 6.dp.toPx()) / (6.dp.toPx())).coerceIn(0f, 1f)
+                    drawKeyline(bubbleKeyline, keylineWidthPx, sz / 2f, keylineFade * grow)
+                }
         ) {
             val shown = bubble ?: shownBubble
             if (shown != null) {
@@ -884,6 +906,16 @@ fun IslandOverlay(
                     }
                     .drawBehind {
                         drawRect(lerp(IslandSpec.Fill, cardFill, ghost.cardness.value.coerceIn(0f, 1f)))
+                    }
+                    .drawWithContent {
+                        drawContent()
+                        val w = ghost.w.value
+                        val h = ghost.h.value
+                        drawKeyline(
+                            ghostKeyline, keylineWidthPx,
+                            ghost.r.value.coerceIn(0f, minOf(w, h) / 2f),
+                            keylineFade * dotFade(maxOf(w, h))
+                        )
                     }
             ) {
                 ContentLayer(gi.fromPlan.main, Alignment.TopCenter, Modifier.graphicsLayer {
@@ -940,6 +972,19 @@ fun IslandOverlay(
                 }
                 .drawBehind {
                     drawRect(lerp(IslandSpec.Fill, cardFill, anim.cardness.value.coerceIn(0f, 1f)))
+                }
+                .drawWithContent {
+                    drawContent()
+                    // Drawn after the content, inside the clipped + jelly-scaled layer, so it follows
+                    // every frame of the morph. Fades out as the shape shrinks into the camera dot.
+                    val w = anim.w.value
+                    val h = anim.h.value
+                    val hiddenNow = mode == IslandMode.HIDDEN && displayedMode == IslandMode.HIDDEN
+                    drawKeyline(
+                        mainKeyline, keylineWidthPx,
+                        anim.r.value.coerceIn(0f, minOf(w, h) / 2f),
+                        if (hiddenNow) 0f else keylineFade * dotFade(w)
+                    )
                 }
         ) {
             CompositionLocalProvider(
@@ -3124,4 +3169,52 @@ private fun bubbleTimerFraction(live: IslandLive?, now: Long, mockSeconds: Int):
     val left = live.remainingMs(now) ?: return 1f
     if (total <= 0L) return 1f
     return (left.toFloat() / total).coerceIn(0f, 1f)
+}
+
+
+// ---- Keyline (Phase 4.8) ------------------------------------------------------------------------
+
+/** Content colour for the tinted keyline (Apple's keylineTint idea), per mode. */
+private fun keylineTintOf(mode: IslandMode, media: IslandMediaInfo?): Color = when (mode) {
+    IslandMode.COMPACT, IslandMode.EXPANDED, IslandMode.INCOMING_PILL -> IslandSpec.CallGreen
+    IslandMode.TIMER_PILL, IslandMode.TIMER_CARD -> IslandSpec.TimerBlue
+    IslandMode.REC_PILL, IslandMode.REC_CARD -> IslandSpec.RecRed
+    IslandMode.MUSIC, IslandMode.COMPACT_MUSIC -> media?.accent ?: IslandSpec.MusicGreen
+    IslandMode.WIDE -> IslandSpec.ChargeGreen
+    IslandMode.HIDDEN -> Color.White
+}
+
+private fun keylineTintOf(kind: BubbleKind?, media: IslandMediaInfo?): Color = when (kind) {
+    BubbleKind.TIMER, BubbleKind.STOPWATCH -> IslandSpec.TimerBlue
+    BubbleKind.RECORDER -> IslandSpec.RecRed
+    BubbleKind.CALL, BubbleKind.INCOMING -> IslandSpec.CallGreen
+    BubbleKind.MUSIC -> media?.accent ?: IslandSpec.MusicGreen
+    null -> Color.White
+}
+
+/** Lighten a tint toward white a little, so a dark album colour still reads as an edge. */
+private fun keylineColour(tint: Color?, opacity: Float): Color {
+    val base = if (tint == null) Color.White else lerp(tint, Color.White, 0.25f)
+    return base.copy(alpha = opacity.coerceIn(0f, 1f))
+}
+
+/**
+ * Thin stroke drawn fully INSIDE the current rounded shape (nothing outside it, no glow).
+ * [radiusPx] = the shape's corner radius in this layer's pixels; [fade] 0..1 multiplies the alpha.
+ */
+private fun DrawScope.drawKeyline(colour: Color, widthPx: Float, radiusPx: Float, fade: Float) {
+    val a = colour.alpha * fade.coerceIn(0f, 1f)
+    if (a < 0.004f || widthPx <= 0f) return
+    val w = size.width
+    val h = size.height
+    if (w < widthPx * 4f || h < widthPx * 4f) return
+    val half = widthPx / 2f
+    val r = (radiusPx.coerceIn(0f, minOf(w, h) / 2f) - half).coerceAtLeast(0f)
+    drawRoundRect(
+        color = colour.copy(alpha = a),
+        topLeft = Offset(half, half),
+        size = Size(w - widthPx, h - widthPx),
+        cornerRadius = CornerRadius(r, r),
+        style = Stroke(width = widthPx)
+    )
 }

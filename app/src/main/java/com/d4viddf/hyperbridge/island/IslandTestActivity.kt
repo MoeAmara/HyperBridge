@@ -242,6 +242,7 @@ private fun IslandTestScreen(
 
         Spacer(Modifier.height(12.dp))
         MusicCardSection()
+        KeylineSection()
 
         Spacer(Modifier.height(12.dp))
         MusicSection(onOpenNotificationAccess)
@@ -384,6 +385,41 @@ private fun MusicCardSection() {
         Toggle("Chase light (comet on the bar)", l.musicChase) { l.copy(musicChase = it) }
         Toggle("Light under the finger", l.musicDiffuse) { l.copy(musicDiffuse = it) }
         Toggle("Ripple on button tap", l.musicRipple) { l.copy(musicRipple = it) }
+    }
+}
+
+/** Keyline (Phase 4.8): thin light edge inside the island so it stays visible over dark apps, like Apple's. */
+@Composable
+private fun KeylineSection() {
+    val context = LocalContext.current
+    val l by IslandController.look.collectAsState()
+    fun set(n: IslandLook) {
+        IslandController.setLook(n)
+        IslandCalibrationStore.saveLook(context, n)
+    }
+    Text("Keyline (edge)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Text(
+        "A very thin light line drawn inside the island's edge, so it doesn't vanish over dark apps (Apple does this in Dark Mode). " +
+            "On light backgrounds it is almost invisible. Nothing is drawn outside the island.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("Always", "Dark mode only", "Off").forEachIndexed { i, label ->
+            if (l.keylineMode == i) {
+                Button(onClick = { set(l.copy(keylineMode = i)) }, modifier = Modifier.weight(1f)) { Text(label, maxLines = 1) }
+            } else {
+                OutlinedButton(onClick = { set(l.copy(keylineMode = i)) }, modifier = Modifier.weight(1f)) { Text(label, maxLines = 1) }
+            }
+        }
+    }
+    if (l.keylineMode != 2) {
+        CalRow("Width", l.keylineWidthDp, 0.5f, 2f, 0.25f, " dp") { set(l.copy(keylineWidthDp = it)) }
+        CalRow("Opacity", l.keylineOpacity * 100f, 5f, 40f, 1f, "%") { set(l.copy(keylineOpacity = it / 100f)) }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Tint with content (like Apple)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = l.keylineTint, onCheckedChange = { set(l.copy(keylineTint = it)) })
+        }
     }
 }
 
